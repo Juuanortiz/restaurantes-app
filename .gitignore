@@ -1,0 +1,16 @@
+# Copias de seguridad exportadas desde la app (contienen tus sitios, reseñas y fotos)
+mis-sitios-*.json
+*.backup.json
+
+# Claves y configuración local: nunca deben subirse
+.env
+.env.*
+*.key
+credentials*.json
+client_secret*.json
+
+# Sistema / editor
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
