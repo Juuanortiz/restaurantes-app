@@ -3,6 +3,7 @@ import {
   KINDS, CUISINES, detectPlatform, findUrl, fetchVideoMeta, thumbnailToDataUrl,
   heuristicParse, claudeExtract, friendlyApiError,
 } from './extract.js';
+import { gp, NeedsAuthError } from './gphotos.js';
 
 // ---------- Utilidades ----------
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -93,6 +94,64 @@ async function compressImage(file, max = 1600, quality = 0.85) {
   } catch {
     return file; // formato no soportado por canvas (p. ej. HEIC en algunos navegadores): se guarda tal cual
   }
+}
+
+// Registro de foto en IndexedDB:
+//   { id, placeId, blob, createdAt, gid?, pending? }
+//   - Sin Google Fotos: blob = foto completa (reducida a 1600 px).
+//   - Subida a Google Fotos: gid = id en Google Fotos, blob = miniatura de 480 px (la original está en Google).
+//   - pending = true: aún por subir (sin conexión o sesión caducada); blob = foto completa.
+const makeThumb = (blob) => compressImage(blob, 480, 0.8);
+
+function photoDescription(place) {
+  const r = place.review;
+  return [place.name, [place.area, place.city].filter(Boolean).join(', '), r?.rating ? starsTxt(r.rating) : '', 'Mis Sitios']
+    .filter(Boolean).join(' · ');
+}
+
+/** Sube a Google Fotos los registros indicados y los actualiza. Devuelve cuántos se subieron. */
+async function uploadRecords(records) {
+  if (!records.length) return 0;
+  const items = records.map(rec => {
+    const place = state.places.find(p => p.id === rec.placeId) || {};
+    const ext = (rec.blob.type || 'image/jpeg').split('/')[1] || 'jpg';
+    return { blob: rec.blob, fileName: `${(place.name || 'foto').replace(/[^\p{L}\d]+/gu, '-')}-${rec.id.slice(0, 6)}.${ext}`, description: photoDescription(place) };
+  });
+  const ids = await gp.upload(items);
+  let n = 0;
+  for (let i = 0; i < records.length; i++) {
+    if (!ids[i]) continue;
+    const thumb = await makeThumb(records[i].blob);
+    await db.put('photos', { ...records[i], gid: ids[i], pending: false, blob: thumb });
+    const u = urlCache.get(records[i].id);
+    if (u) { URL.revokeObjectURL(u); urlCache.delete(records[i].id); }
+    n++;
+  }
+  return n;
+}
+
+async function pendingRecords() {
+  return (await db.all('photos')).filter(r => r.pending);
+}
+
+/** Debe llamarse desde un clic: puede abrir la ventana de Google. */
+async function syncPending() {
+  try {
+    if (!gp.hasToken()) await gp.requestToken('');
+    const recs = await pendingRecords();
+    const n = await uploadRecords(recs);
+    toast(n === recs.length ? `${n} fotos subidas a Google Fotos` : `Subidas ${n} de ${recs.length} fotos. Vuelve a intentarlo con las demás.`);
+  } catch (e) {
+    toast('No se pudieron subir: ' + e.message, 4000);
+  }
+  if (state.tab === 'ajustes') renderSettings();
+}
+
+/** Quita del álbum de Google Fotos las fotos indicadas (si hay sesión). */
+async function removeFromGoogle(records) {
+  const gids = records.map(r => r?.gid).filter(Boolean);
+  if (!gids.length || !gp.enabled()) return;
+  try { await gp.removeFromAlbum(gids); } catch { /* sin sesión: quedan en el álbum */ }
 }
 
 // ---------- Navegación ----------
@@ -495,8 +554,27 @@ async function showDetail(id) {
   if (r && p.photoIds?.length) {
     const urls = await Promise.all(p.photoIds.map(photoUrl));
     const g = $('#detail-gallery');
-    if (g) g.innerHTML = urls.filter(Boolean).map(u => `<div class="ph"><img src="${u}" alt="Foto de la reseña" data-zoom></div>`).join('');
+    if (g) g.innerHTML = p.photoIds.map((pid, i) => urls[i] ? `<div class="ph"><img src="${urls[i]}" alt="Foto de la reseña" data-zoom data-photo="${pid}"></div>` : '').join('');
   }
+}
+
+// ---------- Visor ----------
+// Muestra al momento la copia local y, si la foto está en Google Fotos y hay sesión, la cambia por la original.
+async function openLightbox(localSrc, photoId) {
+  const img = $('#lightbox-img');
+  img.onerror = null;
+  img.src = localSrc;
+  $('#lightbox').showModal();
+  if (!photoId || !gp.enabled() || !gp.hasToken()) return;
+  try {
+    const rec = await db.get('photos', photoId);
+    if (!rec?.gid) return;
+    const urls = await gp.baseUrls([rec.gid]);
+    if (!urls[rec.gid] || !$('#lightbox').open) return;
+    const hi = new Image();
+    hi.onload = () => { if (img.src === localSrc) img.src = hi.src; };
+    hi.src = urls[rec.gid] + '=w2048-h2048';
+  } catch { /* se queda la copia local */ }
 }
 
 // ---------- Reseña ----------
@@ -559,7 +637,7 @@ function paintReviewGallery() {
   const g = $('#review-gallery');
   if (!g) return;
   g.innerHTML = reviewDraft.photos.map((ph, i) => `
-    <div class="ph"><img src="${ph.url}" alt="Foto ${i + 1}" data-zoom>
+    <div class="ph"><img src="${ph.url}" alt="Foto ${i + 1}" data-zoom data-photo="${ph.isNew ? '' : ph.id}">
     <button type="button" class="rm" data-rm-photo="${i}" aria-label="Quitar foto">×</button></div>`).join('');
 }
 
@@ -573,15 +651,21 @@ async function addReviewPhotos(files) {
 
 async function submitReview(form) {
   if (!reviewDraft.rating) { toast('Elige una valoración de 1 a 5 estrellas'); return; }
+  const newPhotos = reviewDraft.photos.filter(x => x.isNew);
+  // Pedir el token ANTES de cualquier await para que el navegador no bloquee la ventana de Google.
+  const useGoogle = gp.enabled() && (newPhotos.length || reviewDraft.removed.length);
+  const tokenReady = useGoogle && !gp.hasToken() ? gp.requestToken('').catch(e => e) : Promise.resolve();
+
   const p = { ...state.places.find(x => x.id === reviewDraft.placeId) };
   const fd = new FormData(form);
   const btn = form.querySelector('[type=submit]');
   btn.disabled = true;
 
-  for (const ph of reviewDraft.photos.filter(x => x.isNew)) {
-    await db.put('photos', { id: ph.id, placeId: p.id, blob: ph.blob, createdAt: Date.now() });
-    urlCache.set(ph.id, ph.url);
-  }
+  const newRecords = newPhotos.map(ph => ({ id: ph.id, placeId: p.id, blob: ph.blob, createdAt: Date.now(), pending: gp.enabled() }));
+  for (const rec of newRecords) await db.put('photos', rec);
+  newPhotos.forEach(ph => urlCache.set(ph.id, ph.url));
+
+  const removedRecords = await Promise.all(reviewDraft.removed.map(pid => db.get('photos', pid)));
   for (const pid of reviewDraft.removed) {
     await db.del('photos', pid);
     const u = urlCache.get(pid);
@@ -602,7 +686,25 @@ async function submitReview(form) {
   if (wasPending) { p.status = 'probados'; p.order = nextOrder('probados'); }
   await savePlace(p);
   reviewDraft = null;
-  if (wasPending) toast('¡Movido a Probados!');
+
+  const msgs = wasPending ? ['¡Movido a Probados!'] : [];
+  if (useGoogle) {
+    btn.textContent = 'Subiendo fotos…';
+    const tokErr = await tokenReady;
+    if (tokErr instanceof Error) {
+      if (newRecords.length) msgs.push('Las fotos se subirán a Google Fotos al sincronizar (Ajustes).');
+    } else {
+      try {
+        await removeFromGoogle(removedRecords);
+        const n = await uploadRecords(newRecords);
+        if (n < newRecords.length) msgs.push(`Subidas ${n} de ${newRecords.length} fotos; el resto queda pendiente (Ajustes).`);
+        else if (n) msgs.push(`${n} ${n === 1 ? 'foto subida' : 'fotos subidas'} a Google Fotos.`);
+      } catch (e) {
+        msgs.push(`No se pudieron subir las fotos (${e.message}). Quedan pendientes en Ajustes.`);
+      }
+    }
+  }
+  if (msgs.length) toast(msgs.join(' '), msgs.length > 1 ? 4500 : 2600);
   if (location.hash !== '#probados') location.hash = '#probados'; else renderList();
   showDetail(p.id);
 }
@@ -613,6 +715,46 @@ function renderSettings() {
   $('#count-probados').textContent = state.places.filter(p => p.status === 'probados').length;
   $('#api-key').value = getApiKey();
   $('#api-model').value = getModel();
+  renderGooglePanel();
+}
+
+async function renderGooglePanel() {
+  const clientInput = $('#gp-client-id');
+  if (document.activeElement !== clientInput) clientInput.value = gp.clientId();
+  const enabled = gp.enabled();
+  const album = gp.album();
+  const pendingCount = (await pendingRecords()).length;
+  const status = !gp.clientId() ? 'Sin configurar.'
+    : !enabled ? 'No conectado. Las fotos se guardan solo en este dispositivo.'
+      : gp.hasToken() ? '✅ Conectado.' : '✅ Activado. Al subir fotos puede pedirte iniciar sesión de nuevo.';
+  $('#gp-status').textContent = status + (pendingCount ? ` ${pendingCount} ${pendingCount === 1 ? 'foto pendiente' : 'fotos pendientes'} de subir.` : '');
+  $('#gp-connect').hidden = enabled;
+  $('#gp-disconnect').hidden = !enabled;
+  $('#gp-sync').hidden = !enabled || !pendingCount;
+  $('#gp-album').hidden = !enabled || !album.url;
+  if (album.url) $('#gp-album').href = album.url;
+}
+
+async function connectGoogle() {
+  const id = $('#gp-client-id').value.trim();
+  if (!/\.apps\.googleusercontent\.com$/.test(id)) { toast('Pega el ID de cliente (termina en .apps.googleusercontent.com)', 4000); return; }
+  if (id !== gp.clientId()) gp.setClientId(id);
+  const btn = $('#gp-connect');
+  btn.disabled = true;
+  try {
+    await gp.connect();
+    // Las fotos que ya tenías solo en el dispositivo pasan a la cola de subida
+    const local = (await db.all('photos')).filter(r => !r.gid && !r.pending);
+    for (const r of local) await db.put('photos', { ...r, pending: true });
+    const pend = await pendingRecords();
+    const n = pend.length ? await uploadRecords(pend) : 0;
+    toast(n ? `Conectado. ${n} fotos subidas al álbum «Mis Sitios».` : 'Google Fotos conectado. Álbum «Mis Sitios» listo.', 4000);
+  } catch (e) {
+    toast('No se pudo conectar: ' + e.message, 5000);
+  } finally {
+    btn.disabled = false;
+    renderGooglePanel();
+  }
 }
 
 const blobToDataUrl = (blob) => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsDataURL(blob); });
@@ -622,7 +764,10 @@ async function exportData() {
   const data = {
     app: 'mis-sitios', version: 1, exportedAt: new Date().toISOString(),
     places: state.places,
-    photos: await Promise.all(photos.map(async ph => ({ id: ph.id, placeId: ph.placeId, createdAt: ph.createdAt, data: await blobToDataUrl(ph.blob) }))),
+    // Las fotos subidas a Google Fotos solo llevan su miniatura: la copia es mucho más ligera
+    photos: await Promise.all(photos.map(async ph => ({
+      id: ph.id, placeId: ph.placeId, createdAt: ph.createdAt, gid: ph.gid || '', pending: !!ph.pending, data: await blobToDataUrl(ph.blob),
+    }))),
   };
   const blob = new Blob([JSON.stringify(data)], { type: 'application/json' });
   const a = document.createElement('a');
@@ -638,7 +783,8 @@ async function importData(file) {
     if (data.app !== 'mis-sitios' || !Array.isArray(data.places)) throw new Error('El archivo no es una copia de Mis Sitios.');
     if (!confirm(`Importar ${data.places.length} sitios? Los que ya existan se actualizarán.`)) return;
     const photos = await Promise.all((data.photos || []).map(async ph => ({
-      id: ph.id, placeId: ph.placeId, createdAt: ph.createdAt, blob: await (await fetch(ph.data)).blob(),
+      id: ph.id, placeId: ph.placeId, createdAt: ph.createdAt, gid: ph.gid || undefined, pending: !!ph.pending,
+      blob: await (await fetch(ph.data)).blob(),
     })));
     await db.putMany('places', data.places);
     if (photos.length) await db.putMany('photos', photos);
@@ -702,8 +848,10 @@ function bind() {
         case 'delete': {
           const p = state.places.find(x => x.id === id);
           if (!confirm(`¿Eliminar «${p.name}» y sus fotos?`)) return;
+          const recs = await db.photosOf(id);
           await db.del('places', id);
           await db.delPhotosOf(id);
+          removeFromGoogle(recs);
           state.places = state.places.filter(x => x.id !== id);
           closeSheet(); renderList(); toast('Eliminado');
           break;
@@ -718,8 +866,7 @@ function bind() {
     }
     const zoom = e.target.closest('[data-zoom]');
     if (zoom) {
-      $('#lightbox-img').src = zoom.src;
-      $('#lightbox').showModal();
+      openLightbox(zoom.src, zoom.dataset.photo);
       return;
     }
     const star = e.target.closest('[data-star]');
@@ -761,6 +908,17 @@ function bind() {
     toast('Ajustes guardados');
   });
   $('#export').addEventListener('click', exportData);
+  $('#gp-client-id').addEventListener('change', e => {
+    const v = e.target.value.trim();
+    if (v && v !== gp.clientId()) { gp.setClientId(v); gp.preload(); }
+  });
+  $('#gp-connect').addEventListener('click', connectGoogle);
+  $('#gp-sync').addEventListener('click', syncPending);
+  $('#gp-disconnect').addEventListener('click', () => {
+    gp.disconnect();
+    toast('Google Fotos desconectado. Las fotos ya subidas siguen en tu álbum.', 3500);
+    renderGooglePanel();
+  });
   $('#wipe').addEventListener('click', async () => {
     if (!confirm('¿Seguro? Se borrarán TODOS los sitios, reseñas y fotos de este dispositivo.')) return;
     await db.clear('places'); await db.clear('photos');
@@ -785,6 +943,7 @@ async function init() {
   await loadPlaces();
   route();
   handleShareTarget();
+  gp.preload(); // así la ventana de Google puede abrirse justo al pulsar "Guardar reseña"
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 }
 

@@ -58,6 +58,22 @@
         <button class="btn btn-primary" id="save-settings" type="button">Guardar</button>
       </div>
 
+      <div class="panel" id="gp-panel">
+        <h2>Fotos en Google Fotos</h2>
+        <p class="muted">Las fotos de tus reseñas se suben a un álbum «Mis Sitios» de tu Google Fotos. En el móvil se queda solo una miniatura. Desde Google Fotos puedes compartir el álbum con quien quieras.</p>
+        <label class="field">ID de cliente de Google
+          <input id="gp-client-id" placeholder="1234…apps.googleusercontent.com" autocomplete="off" />
+          <span class="help">Se crea una sola vez en Google Cloud. Los pasos están en el README del proyecto.</span>
+        </label>
+        <p id="gp-status" class="status-line"></p>
+        <div class="row">
+          <button class="btn btn-primary" id="gp-connect" type="button">Conectar Google Fotos</button>
+          <button class="btn" id="gp-sync" type="button" hidden>Subir fotos pendientes</button>
+          <a class="btn" id="gp-album" target="_blank" rel="noopener" hidden>Abrir álbum</a>
+          <button class="btn btn-ghost" id="gp-disconnect" type="button" hidden>Desconectar</button>
+        </div>
+      </div>
+
       <div class="panel">
         <h2>Copia de seguridad</h2>
         <p class="muted">Los datos y fotos se guardan en este dispositivo. Exporta una copia para pasarla a otro móvil u ordenador.</p>
