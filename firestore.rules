@@ -1,0 +1,43 @@
+rules_version = '2';
+
+// Reglas de seguridad de la lista compartida.
+// Cópialas en Firebase → Firestore Database → Reglas, cambia el correo del propietario y pulsa "Publicar".
+// El correo se escribe SOLO en la consola de Firebase: no hace falta (ni conviene) guardarlo en este archivo.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    // ⬇️ Cambia esto por tu correo de Google (en minúsculas)
+    function isOwner() {
+      return signedIn() && request.auth.token.email.lower() == 'TU_CORREO@gmail.com';
+    }
+
+    // Miembros: el propietario y los correos que él añada desde la app (Ajustes → Lista compartida)
+    function isMember() {
+      return isOwner() || (signedIn()
+        && exists(/databases/$(database)/documents/config/members)
+        && request.auth.token.email.lower() in get(/databases/$(database)/documents/config/members).data.emails);
+    }
+
+    match /config/members {
+      allow read: if isMember();
+      allow write: if isOwner();
+    }
+
+    match /places/{placeId} {
+      allow read, write: if isMember();
+
+      match /photos/{photoId} {
+        allow read, write: if isMember();
+      }
+    }
+
+    // Todo lo demás, cerrado
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

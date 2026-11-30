@@ -1,6 +1,9 @@
-// Almacenamiento local con IndexedDB (sitios + fotos como Blob).
+// Almacenamiento local del dispositivo (IndexedDB).
+// - "uploads": fotos a tamaño completo pendientes de subir a Google Fotos (solo en este dispositivo).
+// - "places" / "photos": datos de la versión anterior (solo local). Se conservan para poder migrarlos
+//   a la lista compartida desde Ajustes.
 const DB_NAME = 'mis-sitios';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 let dbPromise;
 
 function openDb() {
@@ -14,6 +17,7 @@ function openDb() {
           const s = db.createObjectStore('photos', { keyPath: 'id' });
           s.createIndex('placeId', 'placeId');
         }
+        if (!db.objectStoreNames.contains('uploads')) db.createObjectStore('uploads', { keyPath: 'id' });
       };
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => reject(req.error);
@@ -41,15 +45,6 @@ export const db = {
   put: (store, value) => run(store, 'readwrite', s => s.put(value)),
   del: (store, id) => run(store, 'readwrite', s => s.delete(id)),
   clear: (store) => run(store, 'readwrite', s => s.clear()),
-  putMany: (store, values) => run(store, 'readwrite', s => { values.forEach(v => s.put(v)); }),
-  photosOf: (placeId) => run('photos', 'readonly', s => s.index('placeId').getAll(placeId)),
-  delPhotosOf: (placeId) => run('photos', 'readwrite', s => {
-    const req = s.index('placeId').openKeyCursor(IDBKeyRange.only(placeId));
-    req.onsuccess = () => {
-      const cur = req.result;
-      if (cur) { s.delete(cur.primaryKey); cur.continue(); }
-    };
-  }),
 };
 
 export function uid() {

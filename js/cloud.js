@@ -1,0 +1,127 @@
+// Lista compartida en Firebase (Firestore + inicio de sesión con Google).
+// Estructura:
+//   places/{placeId}                 un sitio (datos, orden, reseña conjunta, miniatura de portada)
+//   places/{placeId}/photos/{id}     una foto: miniatura (dataURL) + id en Google Fotos de quien la subió
+//   config/members                   { owner, emails: [...], albumUrl }  (solo el propietario puede cambiarlo)
+// Quién puede leer/escribir lo deciden las reglas de seguridad de Firestore (ver README).
+// Las escrituras no se esperan en la interfaz: Firestore las aplica al momento en local y las envía
+// al servidor cuando hay conexión (funciona sin conexión gracias a la caché persistente).
+
+const SDK = 'https://www.gstatic.com/firebasejs/13.3.0/';
+let A; // módulo auth
+let F; // módulo firestore
+let auth;
+let fs;
+
+const ls = {
+  get(k, d = '') { try { return localStorage.getItem(k) ?? d; } catch { return d; } },
+  set(k, v) { try { v ? localStorage.setItem(k, v) : localStorage.removeItem(k); } catch { /* sin almacenamiento */ } },
+};
+
+/** Configuración de Firebase guardada en este navegador (nunca en el repositorio). */
+export function getConfig() {
+  try { return JSON.parse(ls.get('ms.fb.config') || 'null'); } catch { return null; }
+}
+export function setConfig(cfg) { ls.set('ms.fb.config', cfg ? JSON.stringify(cfg) : ''); }
+
+/**
+ * Acepta el fragmento que da la consola de Firebase:
+ *   const firebaseConfig = { apiKey: "…", authDomain: "…", … };
+ * o un JSON. Devuelve el objeto de configuración o lanza un error.
+ */
+export function parseConfig(text) {
+  const m = (text || '').match(/\{[\s\S]*\}/);
+  if (!m) throw new Error('No encuentro la configuración. Pega el bloque que empieza por «{» y acaba en «}».');
+  let src = m[0]
+    .replace(/\/\/[^\n]*/g, '')                       // comentarios
+    .replace(/([{,]\s*)([A-Za-z_$][\w$]*)\s*:/g, '$1"$2":') // claves sin comillas
+    .replace(/'([^'\\]*)'/g, '"$1"')                   // comillas simples
+    .replace(/,\s*}/g, '}');                           // coma final
+  let cfg;
+  try { cfg = JSON.parse(src); } catch { throw new Error('La configuración no tiene un formato válido.'); }
+  for (const k of ['apiKey', 'authDomain', 'projectId', 'appId']) {
+    if (!cfg[k]) throw new Error(`Falta «${k}» en la configuración.`);
+  }
+  return {
+    apiKey: cfg.apiKey, authDomain: cfg.authDomain, projectId: cfg.projectId, appId: cfg.appId,
+    ...(cfg.messagingSenderId ? { messagingSenderId: cfg.messagingSenderId } : {}),
+  };
+}
+
+const clean = (o) => JSON.parse(JSON.stringify(o)); // Firestore no admite "undefined"
+
+export const cloud = {
+  ready: false,
+
+  async init(config) {
+    const [appM, authM, fsM] = await Promise.all([
+      import(SDK + 'firebase-app.js'), import(SDK + 'firebase-auth.js'), import(SDK + 'firebase-firestore.js'),
+    ]);
+    A = authM; F = fsM;
+    const app = appM.initializeApp(config);
+    auth = A.getAuth(app);
+    try {
+      fs = F.initializeFirestore(app, { localCache: F.persistentLocalCache({ tabManager: F.persistentMultipleTabManager() }) });
+    } catch {
+      fs = F.getFirestore(app); // navegador sin IndexedDB: funciona sin caché persistente
+    }
+    this.ready = true;
+  },
+
+  onAuth(cb) { return A.onAuthStateChanged(auth, cb); },
+
+  async signIn() {
+    const provider = new A.GoogleAuthProvider();
+    provider.setCustomParameters({ prompt: 'select_account' });
+    await A.signInWithPopup(auth, provider);
+  },
+
+  signOut() { return A.signOut(auth); },
+
+  /** Escucha la lista de sitios en tiempo real. */
+  watchPlaces(onData, onError) {
+    return F.onSnapshot(F.collection(fs, 'places'),
+      snap => onData(snap.docs.map(d => ({ ...d.data(), id: d.id }))),
+      onError);
+  },
+
+  savePlace(p) { return F.setDoc(F.doc(fs, 'places', p.id), clean(p)); },
+
+  /** Guarda varios sitios a la vez (p. ej. al reordenar). */
+  async savePlaces(list) {
+    for (let i = 0; i < list.length; i += 400) {
+      const b = F.writeBatch(fs);
+      list.slice(i, i + 400).forEach(p => b.set(F.doc(fs, 'places', p.id), clean(p)));
+      await b.commit();
+    }
+  },
+
+  async deletePlace(id) {
+    const snap = await F.getDocs(F.collection(fs, 'places', id, 'photos'));
+    const b = F.writeBatch(fs);
+    snap.docs.forEach(d => b.delete(d.ref));
+    b.delete(F.doc(fs, 'places', id));
+    await b.commit();
+    return snap.docs.map(d => d.data());
+  },
+
+  async photos(placeId) {
+    const snap = await F.getDocs(F.collection(fs, 'places', placeId, 'photos'));
+    return snap.docs.map(d => ({ ...d.data(), id: d.id }));
+  },
+
+  savePhoto(placeId, photo) { return F.setDoc(F.doc(fs, 'places', placeId, 'photos', photo.id), clean(photo)); },
+  updatePhoto(placeId, id, data) { return F.setDoc(F.doc(fs, 'places', placeId, 'photos', id), clean(data), { merge: true }); },
+  deletePhoto(placeId, id) { return F.deleteDoc(F.doc(fs, 'places', placeId, 'photos', id)); },
+
+  async getMembers() {
+    const s = await F.getDoc(F.doc(fs, 'config', 'members'));
+    return s.exists() ? s.data() : null;
+  },
+  saveMembers(data) { return F.setDoc(F.doc(fs, 'config', 'members'), clean(data)); },
+
+  /** Borra la caché local de Firestore de este dispositivo (no toca los datos de la nube). */
+  async clearLocalCache() {
+    try { await F.terminate(fs); await F.clearIndexedDbPersistence(fs); } catch { /* sin caché */ }
+  },
+};

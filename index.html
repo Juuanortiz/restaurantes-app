@@ -4,11 +4,11 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <title>Mis Sitios</title>
-  <meta name="description" content="Guarda restaurantes, bares y eventos desde reels y TikToks, ordénalos y reséñalos." />
+  <meta name="description" content="Lista compartida de restaurantes, bares y eventos: guárdalos desde reels y TikToks, ordénalos y reséñalos." />
   <meta name="theme-color" content="#e2553f" />
   <link rel="manifest" href="manifest.webmanifest" />
   <link rel="icon" href="icons/icon.svg" type="image/svg+xml" />
-  <link rel="apple-touch-icon" href="icons/icon.svg" />
+  <link rel="apple-touch-icon" href="icons/icon-192.png" />
   <link rel="stylesheet" href="css/styles.css" />
   <script src="https://cdnjs.cloudflare.com/ajax/libs/Sortable/1.15.2/Sortable.min.js" integrity="sha384-BSxuMLxX+FCbTdYec3TbXlnMGEEM2QXTFdtDaveen71o+jswm2J36+xFqp8k4VHM" crossorigin="anonymous" referrerpolicy="no-referrer" defer></script>
   <script type="module" src="js/app.js"></script>
@@ -16,16 +16,19 @@
 <body>
   <header class="topbar">
     <h1 class="brand"><span aria-hidden="true">🍽️</span> Mis Sitios</h1>
-    <button class="btn btn-primary" id="btn-add" type="button">+ Añadir</button>
+    <button class="btn btn-primary" id="btn-add" type="button" hidden>+ Añadir</button>
   </header>
 
-  <nav class="tabs" role="tablist">
+  <nav class="tabs" role="tablist" id="tabs" hidden>
     <a href="#pendientes" class="tab" data-tab="pendientes" role="tab">Pendientes <span class="count" id="count-pendientes">0</span></a>
     <a href="#probados" class="tab" data-tab="probados" role="tab">Probados <span class="count" id="count-probados">0</span></a>
     <a href="#ajustes" class="tab" data-tab="ajustes" role="tab" aria-label="Ajustes">⚙️</a>
   </nav>
 
   <main id="main">
+    <!-- Configuración inicial / inicio de sesión / sin acceso -->
+    <section id="view-gate" hidden></section>
+
     <!-- Lista (pendientes / probados) -->
     <section id="view-list" hidden>
       <div class="toolbar">
@@ -34,7 +37,7 @@
         <button class="btn btn-ghost" id="btn-filters" type="button" aria-expanded="false">Filtros <span id="filter-badge" class="badge" hidden></span></button>
       </div>
       <div id="filters" class="filters" hidden></div>
-      <p class="hint" id="drag-hint" hidden>Arrastra ⠿ para ordenar según tu preferencia.</p>
+      <p class="hint" id="drag-hint" hidden>Arrastra ⠿ para ordenar según vuestra preferencia.</p>
       <ul id="list" class="cards"></ul>
       <div id="empty" class="empty" hidden></div>
     </section>
@@ -42,8 +45,36 @@
     <!-- Ajustes -->
     <section id="view-settings" hidden>
       <div class="panel">
-        <h2>Extracción automática con IA</h2>
-        <p class="muted">Para sacar nombre, dirección, tipo de comida y precio de un vídeo, la app puede usar la API de Claude (Anthropic) con búsqueda web. Necesitas tu propia clave de API. Sin clave, la app intenta leer la descripción del vídeo y tú completas el resto.</p>
+        <h2>Cuenta</h2>
+        <p id="account-line" class="muted"></p>
+        <button class="btn" id="sign-out" type="button">Cerrar sesión</button>
+      </div>
+
+      <div class="panel" id="members-panel">
+        <h2>Lista compartida</h2>
+        <p class="muted">Solo estas cuentas de Google pueden ver y editar la lista. El propietario es el único que puede cambiarlas.</p>
+        <div id="members-body"></div>
+      </div>
+
+      <div class="panel" id="gp-panel">
+        <h2>Fotos en Google Fotos</h2>
+        <p class="muted">Las fotos originales se suben a un álbum «Mis Sitios» de tu Google Fotos. En la lista compartida se guarda una miniatura que veis los dos.</p>
+        <label class="field">ID de cliente de Google
+          <input id="gp-client-id" placeholder="1234…apps.googleusercontent.com" autocomplete="off" />
+          <span class="help">Viene incluido en el enlace de invitación. Se crea una sola vez en Google Cloud (ver README).</span>
+        </label>
+        <p id="gp-status" class="status-line"></p>
+        <div class="row">
+          <button class="btn btn-primary" id="gp-connect" type="button">Conectar Google Fotos</button>
+          <button class="btn" id="gp-sync" type="button" hidden>Subir fotos pendientes</button>
+          <a class="btn" id="gp-album" target="_blank" rel="noopener" hidden>Abrir mi álbum</a>
+          <button class="btn btn-ghost" id="gp-disconnect" type="button" hidden>Desconectar</button>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h2>Extracción con IA (opcional, de pago)</h2>
+        <p class="muted">Sin clave, la app lee la descripción del vídeo y busca la dirección en OpenStreetMap (gratis). Con una clave de Anthropic, Claude además busca el sitio en internet y es más preciso; cuesta unos céntimos por vídeo.</p>
         <label class="field">Clave de API de Anthropic
           <input type="password" id="api-key" placeholder="sk-ant-…" autocomplete="off" />
         </label>
@@ -54,29 +85,19 @@
             <option value="claude-haiku-5-5">Claude Haiku 5.5 (el más barato)</option>
           </select>
         </label>
-        <p class="muted small">La clave se guarda solo en este navegador y se envía únicamente a api.anthropic.com. No la uses en un ordenador compartido.</p>
+        <p class="muted small">La clave se guarda solo en este navegador y se envía únicamente a api.anthropic.com.</p>
         <button class="btn btn-primary" id="save-settings" type="button">Guardar</button>
       </div>
 
-      <div class="panel" id="gp-panel">
-        <h2>Fotos en Google Fotos</h2>
-        <p class="muted">Las fotos de tus reseñas se suben a un álbum «Mis Sitios» de tu Google Fotos. En el móvil se queda solo una miniatura. Desde Google Fotos puedes compartir el álbum con quien quieras.</p>
-        <label class="field">ID de cliente de Google
-          <input id="gp-client-id" placeholder="1234…apps.googleusercontent.com" autocomplete="off" />
-          <span class="help">Se crea una sola vez en Google Cloud. Los pasos están en el README del proyecto.</span>
-        </label>
-        <p id="gp-status" class="status-line"></p>
-        <div class="row">
-          <button class="btn btn-primary" id="gp-connect" type="button">Conectar Google Fotos</button>
-          <button class="btn" id="gp-sync" type="button" hidden>Subir fotos pendientes</button>
-          <a class="btn" id="gp-album" target="_blank" rel="noopener" hidden>Abrir álbum</a>
-          <button class="btn btn-ghost" id="gp-disconnect" type="button" hidden>Desconectar</button>
-        </div>
+      <div class="panel" id="legacy-panel" hidden>
+        <h2>Datos de la versión anterior</h2>
+        <p class="muted" id="legacy-text"></p>
+        <button class="btn btn-primary" id="legacy-migrate" type="button">Subir a la lista compartida</button>
       </div>
 
       <div class="panel">
         <h2>Copia de seguridad</h2>
-        <p class="muted">Los datos y fotos se guardan en este dispositivo. Exporta una copia para pasarla a otro móvil u ordenador.</p>
+        <p class="muted">Descarga toda la lista (con miniaturas) en un archivo, o importa una copia.</p>
         <div class="row">
           <button class="btn" id="export" type="button">Exportar (.json)</button>
           <label class="btn" for="import-file">Importar…</label>
@@ -85,9 +106,9 @@
       </div>
 
       <div class="panel danger">
-        <h2>Borrar todo</h2>
-        <p class="muted">Elimina todos los sitios, reseñas y fotos de este dispositivo.</p>
-        <button class="btn btn-danger" id="wipe" type="button">Borrar todos los datos</button>
+        <h2>Este dispositivo</h2>
+        <p class="muted">Borra de este navegador la caché, las fotos pendientes de subir y los ajustes (claves, configuración). La lista compartida no se toca.</p>
+        <button class="btn btn-danger" id="wipe" type="button">Borrar datos de este dispositivo</button>
       </div>
     </section>
   </main>

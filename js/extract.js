@@ -56,7 +56,7 @@ export async function fetchVideoMeta(url) {
 }
 
 /** Intenta descargar la miniatura y guardarla reducida como dataURL (las URLs de TikTok caducan). */
-export async function thumbnailToDataUrl(src, max = 360) {
+export async function thumbnailToDataUrl(src, max = 240) {
   if (!src) return '';
   try {
     const r = await fetch(src);

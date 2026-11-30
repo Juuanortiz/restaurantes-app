@@ -229,3 +229,37 @@ dialog { color: var(--text); }
   background: var(--text); color: var(--bg); padding: 10px 16px; border-radius: 10px; z-index: 100;
   box-shadow: var(--shadow); max-width: calc(100vw - 32px);
 }
+
+/* Pantalla de acceso / configuración */
+.gate { max-width: 520px; margin: 24px auto; text-align: center; }
+.gate .big { font-size: 3rem; }
+.gate .panel { text-align: left; }
+.gate ol { padding-left: 1.2rem; }
+.gate li { margin-bottom: 6px; }
+
+/* Pestañas dentro de la hoja "Añadir" */
+.mode-tabs { display: flex; gap: 4px; background: var(--surface-2); padding: 4px; border-radius: 12px; margin: 4px 0 14px; }
+.mode-tabs button {
+  flex: 1; border: 0; background: transparent; color: var(--muted); font: inherit; font-weight: 600;
+  padding: 8px; border-radius: 9px; cursor: pointer;
+}
+.mode-tabs button.on { background: var(--surface); color: var(--text); box-shadow: var(--shadow); }
+
+.search-row { display: grid; grid-template-columns: 1fr auto; gap: 8px; }
+.results { list-style: none; padding: 0; margin: 12px 0 0; display: grid; gap: 8px; }
+.result {
+  width: 100%; text-align: left; display: grid; gap: 2px; padding: 10px 12px; cursor: pointer;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 12px; color: var(--text); font: inherit;
+}
+.result:hover { border-color: var(--accent); }
+.result .r-name { font-weight: 700; }
+.result .r-meta, .result .r-addr { color: var(--muted); font-size: .85rem; }
+.attrib { color: var(--muted); font-size: .75rem; margin-top: 8px; }
+.attrib a { color: inherit; }
+
+/* Miembros */
+.members { list-style: none; padding: 0; margin: 8px 0 12px; display: grid; gap: 6px; }
+.members li { display: flex; align-items: center; gap: 8px; justify-content: space-between; background: var(--surface-2); border-radius: 10px; padding: 6px 10px; overflow-wrap: anywhere; }
+.inline-field { display: grid; grid-template-columns: 1fr auto; gap: 8px; margin-bottom: 12px; }
+.edited-by { color: var(--muted); font-size: .8rem; margin-top: 8px; }
+.field-row { display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: end; }

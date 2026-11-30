@@ -3,7 +3,9 @@ import {
   KINDS, CUISINES, detectPlatform, findUrl, fetchVideoMeta, thumbnailToDataUrl,
   heuristicParse, claudeExtract, friendlyApiError,
 } from './extract.js';
-import { gp, NeedsAuthError } from './gphotos.js';
+import { gp } from './gphotos.js';
+import { cloud, getConfig, setConfig, parseConfig } from './cloud.js';
+import { searchPlaces, findPlace, ATTRIBUTION_HTML } from './osm.js';
 
 // ---------- Utilidades ----------
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -11,6 +13,7 @@ const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const euros = (n) => (n ? '€'.repeat(n) : '');
 const starsTxt = (r) => (r ? '★'.repeat(r) + '☆'.repeat(5 - r) : '');
+const fmtDate = (t) => (t ? new Date(t).toLocaleDateString('es-ES', { day: 'numeric', month: 'short', year: 'numeric' }) : '');
 const KIND_EMOJI = { 'Restaurante': '🍽️', 'Bar': '🍻', 'Cafetería': '☕', 'Pastelería / Panadería': '🥐', 'Heladería': '🍦', 'Food truck': '🚚', 'Mercado': '🧺', 'Evento': '🎪', 'Otro': '📍' };
 const AGAIN = { si: 'Volvería', quiza: 'Quizá volvería', no: 'No volvería' };
 
@@ -39,48 +42,8 @@ function safeHref(u) {
   return 'https://' + u;
 }
 
-// ---------- Estado ----------
-const emptyFilters = () => ({ cuisine: new Set(), kind: new Set(), price: new Set(), city: new Set(), minRating: 0, again: new Set() });
-const state = {
-  places: [],
-  tab: 'pendientes',
-  search: { pendientes: '', probados: '' },
-  sort: { pendientes: store.get('ms.sort.pendientes', 'manual'), probados: store.get('ms.sort.probados', 'rating') },
-  filters: { pendientes: emptyFilters(), probados: emptyFilters() },
-  filtersOpen: false,
-};
-
-const SORTS = {
-  pendientes: [['manual', 'Mi orden'], ['recent', 'Más recientes'], ['priceAsc', 'Precio ↑'], ['priceDesc', 'Precio ↓'], ['name', 'Nombre']],
-  probados: [['rating', 'Mejor valorados'], ['manual', 'Mi ranking'], ['visit', 'Visita reciente'], ['priceAsc', 'Precio ↑'], ['priceDesc', 'Precio ↓'], ['name', 'Nombre']],
-};
-
-async function loadPlaces() {
-  state.places = await db.all('places');
-}
-
-async function savePlace(p) {
-  p.updatedAt = Date.now();
-  await db.put('places', p);
-  const i = state.places.findIndex(x => x.id === p.id);
-  if (i >= 0) state.places[i] = p; else state.places.push(p);
-}
-
-function nextOrder(status) {
-  const orders = state.places.filter(p => p.status === status).map(p => p.order ?? 0);
-  return orders.length ? Math.max(...orders) + 1 : 0;
-}
-
-// ---------- Fotos ----------
-const urlCache = new Map();
-async function photoUrl(id) {
-  if (urlCache.has(id)) return urlCache.get(id);
-  const rec = await db.get('photos', id);
-  if (!rec) return '';
-  const u = URL.createObjectURL(rec.blob);
-  urlCache.set(id, u);
-  return u;
-}
+const blobToDataUrl = (blob) => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsDataURL(blob); });
+const dataUrlToBlob = async (u) => (await fetch(u)).blob();
 
 async function compressImage(file, max = 1600, quality = 0.85) {
   try {
@@ -92,70 +55,157 @@ async function compressImage(file, max = 1600, quality = 0.85) {
     c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
     return await new Promise(res => c.toBlob(b => res(b || file), 'image/jpeg', quality));
   } catch {
-    return file; // formato no soportado por canvas (p. ej. HEIC en algunos navegadores): se guarda tal cual
+    return file; // formato no soportado por canvas (p. ej. HEIC en algunos navegadores)
+  }
+}
+// Miniatura que se guarda en la lista compartida (~60-100 KB) y portada de la tarjeta (~8 KB)
+const makeThumb = async (blob) => blobToDataUrl(await compressImage(blob, 800, 0.72));
+const makeCover = async (dataUrl) => (dataUrl ? blobToDataUrl(await compressImage(await dataUrlToBlob(dataUrl), 160, 0.7)) : '');
+
+// ---------- Estado ----------
+const emptyFilters = () => ({ cuisine: new Set(), kind: new Set(), price: new Set(), city: new Set(), minRating: 0, again: new Set() });
+const state = {
+  phase: 'loading', // loading | setup | login | denied | app
+  user: null,       // { uid, name, email }
+  members: null,    // { owner, emails, albumUrl }
+  places: [],
+  tab: 'pendientes',
+  search: { pendientes: '', probados: '' },
+  sort: { pendientes: store.get('ms.sort.pendientes', 'manual'), probados: store.get('ms.sort.probados', 'rating') },
+  filters: { pendientes: emptyFilters(), probados: emptyFilters() },
+  filtersOpen: false,
+  dragging: false,
+  pendingShare: null,
+};
+
+const me = () => ({ name: state.user?.name || '', email: state.user?.email || '' });
+const myEmail = () => state.user?.email || '';
+const personName = (who) => (who?.name || (who?.email || '').split('@')[0] || 'alguien');
+
+const SORTS = {
+  pendientes: [['manual', 'Nuestro orden'], ['recent', 'Más recientes'], ['priceAsc', 'Precio ↑'], ['priceDesc', 'Precio ↓'], ['name', 'Nombre']],
+  probados: [['rating', 'Mejor valorados'], ['manual', 'Nuestro ranking'], ['visit', 'Visita reciente'], ['priceAsc', 'Precio ↑'], ['priceDesc', 'Precio ↓'], ['name', 'Nombre']],
+};
+
+function onWriteError(e) {
+  console.error(e);
+  toast(e?.code === 'permission-denied' ? 'Tu cuenta no tiene permiso para guardar en esta lista.' : 'Error al guardar: ' + (e?.message || e), 4500);
+}
+
+function upsertLocal(p) {
+  const i = state.places.findIndex(x => x.id === p.id);
+  if (i >= 0) state.places[i] = p; else state.places.push(p);
+}
+
+function savePlace(p) {
+  p.updatedAt = Date.now();
+  p.updatedBy = me();
+  upsertLocal(p);
+  cloud.savePlace(p).catch(onWriteError);
+}
+
+function nextOrder(status) {
+  const orders = state.places.filter(p => p.status === status).map(p => p.order ?? 0);
+  return orders.length ? Math.max(...orders) + 1 : 0;
+}
+
+// ---------- Fases (configuración, acceso, app) ----------
+function setPhase(phase, info = '') {
+  state.phase = phase;
+  const app = phase === 'app';
+  $('#tabs').hidden = !app;
+  $('#btn-add').hidden = !app;
+  $('#view-gate').hidden = app;
+  if (!app) {
+    $('#view-list').hidden = true;
+    $('#view-settings').hidden = true;
+    renderGate(info);
+  } else {
+    route();
   }
 }
 
-// Registro de foto en IndexedDB:
-//   { id, placeId, blob, createdAt, gid?, pending? }
-//   - Sin Google Fotos: blob = foto completa (reducida a 1600 px).
-//   - Subida a Google Fotos: gid = id en Google Fotos, blob = miniatura de 480 px (la original está en Google).
-//   - pending = true: aún por subir (sin conexión o sesión caducada); blob = foto completa.
-const makeThumb = (blob) => compressImage(blob, 480, 0.8);
-
-function photoDescription(place) {
-  const r = place.review;
-  return [place.name, [place.area, place.city].filter(Boolean).join(', '), r?.rating ? starsTxt(r.rating) : '', 'Mis Sitios']
-    .filter(Boolean).join(' · ');
+function renderGate(info) {
+  const g = $('#view-gate');
+  const p = state.phase;
+  if (p === 'loading') {
+    g.innerHTML = `<div class="gate"><div class="status-line" style="justify-content:center"><span class="spinner"></span> Cargando…</div></div>`;
+    return;
+  }
+  if (p === 'login') {
+    g.innerHTML = `<div class="gate">
+      <div class="big">🍽️</div>
+      <h2>Vuestra lista de sitios</h2>
+      <p class="muted">Entra con tu cuenta de Google para ver y editar la lista compartida.</p>
+      ${info ? `<p class="note">${esc(info)}</p>` : ''}
+      <button class="btn btn-primary" type="button" data-action="sign-in">Entrar con Google</button>
+      <p class="small muted" style="margin-top:24px"><a href="#" data-action="reset-config">Cambiar la configuración de Firebase</a></p>
+    </div>`;
+    return;
+  }
+  if (p === 'denied') {
+    g.innerHTML = `<div class="gate">
+      <div class="big">🔒</div>
+      <h2>Sin acceso a la lista</h2>
+      <p>La cuenta <strong>${esc(myEmail())}</strong> no está autorizada.</p>
+      <p class="muted">Pide al propietario que añada tu correo en <em>Ajustes → Lista compartida</em> y vuelve a entrar.</p>
+      <button class="btn" type="button" data-action="sign-out">Cerrar sesión</button>
+    </div>`;
+    return;
+  }
+  // setup
+  g.innerHTML = `<div class="gate">
+    <div class="big">🍽️</div>
+    <h2>Configurar la lista compartida</h2>
+    <p class="muted">Si alguien te ha enviado un <strong>enlace de invitación</strong>, ábrelo y la app se configurará sola.</p>
+    ${info ? `<p class="note">${esc(info)}</p>` : ''}
+    <div class="panel">
+      <p class="small">Si eres quien crea la lista, sigue los pasos del README (Firebase) y pega aquí la configuración de tu app web de Firebase:</p>
+      <form id="setup-form">
+        <label class="field">Configuración de Firebase
+          <textarea name="config" rows="8" placeholder='const firebaseConfig = {&#10;  apiKey: "…",&#10;  authDomain: "…",&#10;  projectId: "…",&#10;  appId: "…"&#10;};' required></textarea>
+        </label>
+        <label class="field">ID de cliente de Google (para Google Fotos, opcional)
+          <input name="clientId" placeholder="…apps.googleusercontent.com" value="${esc(gp.clientId())}" autocomplete="off">
+        </label>
+        <button class="btn btn-primary" type="submit">Guardar y continuar</button>
+      </form>
+    </div>
+  </div>`;
 }
 
-/** Sube a Google Fotos los registros indicados y los actualiza. Devuelve cuántos se subieron. */
-async function uploadRecords(records) {
-  if (!records.length) return 0;
-  const items = records.map(rec => {
-    const place = state.places.find(p => p.id === rec.placeId) || {};
-    const ext = (rec.blob.type || 'image/jpeg').split('/')[1] || 'jpg';
-    return { blob: rec.blob, fileName: `${(place.name || 'foto').replace(/[^\p{L}\d]+/gu, '-')}-${rec.id.slice(0, 6)}.${ext}`, description: photoDescription(place) };
+let unwatch = null;
+function startWatch() {
+  if (unwatch) unwatch();
+  unwatch = cloud.watchPlaces(list => {
+    state.places = list;
+    if (state.phase !== 'app') {
+      setPhase('app');
+      loadMembers();
+      flushShare();
+    } else if (!state.dragging) {
+      refreshView();
+    }
+  }, err => {
+    console.error(err);
+    if (err.code === 'permission-denied') setPhase('denied');
+    else toast('Error de conexión con la lista: ' + err.message, 5000);
   });
-  const ids = await gp.upload(items);
-  let n = 0;
-  for (let i = 0; i < records.length; i++) {
-    if (!ids[i]) continue;
-    const thumb = await makeThumb(records[i].blob);
-    await db.put('photos', { ...records[i], gid: ids[i], pending: false, blob: thumb });
-    const u = urlCache.get(records[i].id);
-    if (u) { URL.revokeObjectURL(u); urlCache.delete(records[i].id); }
-    n++;
-  }
-  return n;
 }
 
-async function pendingRecords() {
-  return (await db.all('photos')).filter(r => r.pending);
+function refreshView() {
+  if (state.phase !== 'app') return;
+  if (state.tab === 'ajustes') renderCounts(); else renderList();
 }
 
-/** Debe llamarse desde un clic: puede abrir la ventana de Google. */
-async function syncPending() {
-  try {
-    if (!gp.hasToken()) await gp.requestToken('');
-    const recs = await pendingRecords();
-    const n = await uploadRecords(recs);
-    toast(n === recs.length ? `${n} fotos subidas a Google Fotos` : `Subidas ${n} de ${recs.length} fotos. Vuelve a intentarlo con las demás.`);
-  } catch (e) {
-    toast('No se pudieron subir: ' + e.message, 4000);
-  }
-  if (state.tab === 'ajustes') renderSettings();
-}
-
-/** Quita del álbum de Google Fotos las fotos indicadas (si hay sesión). */
-async function removeFromGoogle(records) {
-  const gids = records.map(r => r?.gid).filter(Boolean);
-  if (!gids.length || !gp.enabled()) return;
-  try { await gp.removeFromAlbum(gids); } catch { /* sin sesión: quedan en el álbum */ }
+async function loadMembers() {
+  try { state.members = await cloud.getMembers(); } catch { state.members = null; }
+  if (state.tab === 'ajustes') renderMembers();
 }
 
 // ---------- Navegación ----------
 function route() {
+  if (state.phase !== 'app') return;
   const h = (location.hash || '#pendientes').slice(1);
   state.tab = ['pendientes', 'probados', 'ajustes'].includes(h) ? h : 'pendientes';
   $$('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === state.tab));
@@ -163,6 +213,11 @@ function route() {
   $('#view-settings').hidden = state.tab !== 'ajustes';
   if (state.tab === 'ajustes') renderSettings();
   else renderList();
+}
+
+function renderCounts() {
+  $('#count-pendientes').textContent = state.places.filter(p => p.status === 'pendientes').length;
+  $('#count-probados').textContent = state.places.filter(p => p.status === 'probados').length;
 }
 
 // ---------- Lista ----------
@@ -173,7 +228,7 @@ function visiblePlaces() {
   let items = state.places.filter(p => p.status === tab);
 
   if (q) {
-    items = items.filter(p => [p.name, p.cuisine, p.kind, p.city, p.area, p.address, p.description, (p.dishes || []).join(' '), p.review?.text, p.review?.highlights]
+    items = items.filter(p => [p.name, p.cuisine, p.kind, p.city, p.area, p.address, p.description, (p.dishes || []).join(' '), p.review?.text, p.review?.highlights, p.notes]
       .join(' ').toLowerCase().includes(q));
   }
   if (f.cuisine.size) items = items.filter(p => f.cuisine.has(p.cuisine || '—'));
@@ -189,7 +244,7 @@ function visiblePlaces() {
   const byOrder = (a, b) => (a.order ?? 0) - (b.order ?? 0);
   const cmp = {
     manual: byOrder,
-    recent: (a, b) => b.createdAt - a.createdAt,
+    recent: (a, b) => (b.createdAt || 0) - (a.createdAt || 0),
     rating: (a, b) => (b.review?.rating || 0) - (a.review?.rating || 0) || byOrder(a, b),
     visit: (a, b) => (b.review?.visitDate || '').localeCompare(a.review?.visitDate || ''),
     priceAsc: (a, b) => (a.price || 9) - (b.price || 9) || byOrder(a, b),
@@ -207,13 +262,12 @@ function activeFilterCount(tab) {
 let sortable;
 function renderList() {
   const tab = state.tab;
-  $('#count-pendientes').textContent = state.places.filter(p => p.status === 'pendientes').length;
-  $('#count-probados').textContent = state.places.filter(p => p.status === 'probados').length;
+  renderCounts();
 
   const sortSel = $('#sort');
   sortSel.innerHTML = SORTS[tab].map(([v, l]) => `<option value="${v}">${l}</option>`).join('');
   sortSel.value = state.sort[tab];
-  $('#search').value = state.search[tab];
+  if (document.activeElement !== $('#search')) $('#search').value = state.search[tab];
 
   const n = activeFilterCount(tab);
   $('#filter-badge').hidden = !n;
@@ -234,53 +288,46 @@ function renderList() {
     empty.innerHTML = total
       ? `<div class="big">🔎</div><p>Ningún sitio coincide con la búsqueda o los filtros.</p><button class="btn" type="button" data-action="clear-filters">Quitar filtros</button>`
       : tab === 'pendientes'
-        ? `<div class="big">📲</div><p>Aún no tienes sitios pendientes.<br>Pega el enlace de un reel o TikTok para empezar.</p><button class="btn btn-primary" type="button" data-action="add">+ Añadir sitio</button>`
-        : `<div class="big">⭐</div><p>Cuando pruebes un sitio pendiente, escribe tu reseña y aparecerá aquí.</p>`;
+        ? `<div class="big">📲</div><p>Aún no hay sitios pendientes.<br>Pega el enlace de un reel o TikTok, o busca un sitio por su nombre.</p><button class="btn btn-primary" type="button" data-action="add">+ Añadir sitio</button>`
+        : `<div class="big">⭐</div><p>Cuando probéis un sitio pendiente, escribid la reseña y aparecerá aquí.</p>`;
   }
-
-  // Miniaturas: en probados se prefiere tu primera foto
-  items.forEach(async p => {
-    const pid = p.photoIds?.[0];
-    if (!pid) return;
-    const u = await photoUrl(pid);
-    const img = list.querySelector(`[data-id="${p.id}"] .thumb`);
-    if (u && img) img.outerHTML = `<img class="thumb" src="${u}" alt="" loading="lazy">`;
-  });
 
   if (sortable) { sortable.destroy(); sortable = null; }
   if (manual && window.Sortable && items.length > 1) {
     sortable = window.Sortable.create(list, {
-      handle: '.drag', animation: 150, delay: 0,
-      onEnd: () => reorderFromDom(items),
+      handle: '.drag', animation: 150,
+      onStart: () => { state.dragging = true; },
+      onEnd: () => { state.dragging = false; reorderFromDom(items); },
     });
   }
 }
 
-async function reorderFromDom(prevItems) {
-  // Reasigna los "huecos" de orden que ocupaban los elementos visibles: así funciona también con filtros activos.
+function reorderFromDom(prevItems) {
+  // Reasigna los "huecos" de orden que ocupaban los elementos visibles: funciona también con filtros activos.
   const slots = prevItems.map(p => p.order ?? 0).sort((a, b) => a - b);
   const ids = $$('#list .card').map(el => el.dataset.id);
-  const changed = [];
+  const changed = new Map();
   ids.forEach((id, i) => {
     const p = state.places.find(x => x.id === id);
-    if (p && p.order !== slots[i]) { p.order = slots[i]; changed.push(p); }
+    if (p && p.order !== slots[i]) { p.order = slots[i]; changed.set(p.id, p); }
   });
-  // Evita órdenes duplicados de sitios antiguos
-  if (new Set(slots).size !== slots.length) {
+  if (new Set(slots).size !== slots.length) { // órdenes repetidos: se renumera la lista entera
     state.places.filter(p => p.status === state.tab).sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
-      .forEach((p, i) => { if (p.order !== i) { p.order = i; changed.push(p); } });
+      .forEach((p, i) => { if (p.order !== i) { p.order = i; changed.set(p.id, p); } });
   }
-  await db.putMany('places', changed);
+  if (changed.size) cloud.savePlaces([...changed.values()]).catch(onWriteError);
   renderList();
 }
 
 function cardHtml(p, rank, manual) {
   const meta = [p.kind, p.cuisine, euros(p.price), [p.area, p.city].filter(Boolean).join(', ')].filter(Boolean);
   const r = p.review;
-  const thumb = p.thumbnail
-    ? `<img class="thumb" src="${esc(p.thumbnail)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.outerHTML='<div class=&quot;thumb&quot;>${KIND_EMOJI[p.kind] || '📍'}</div>'">`
-    : `<div class="thumb" aria-hidden="true">${KIND_EMOJI[p.kind] || '📍'}</div>`;
-  return `<li class="card ${manual ? '' : 'no-drag'}" data-id="${p.id}" tabindex="0">
+  const img = p.cover || p.thumbnail;
+  const fallback = KIND_EMOJI[p.kind] || '📍';
+  const thumb = img
+    ? `<img class="thumb" src="${esc(img)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.outerHTML='<div class=&quot;thumb&quot;>${fallback}</div>'">`
+    : `<div class="thumb" aria-hidden="true">${fallback}</div>`;
+  return `<li class="card ${manual ? '' : 'no-drag'}" data-id="${esc(p.id)}" tabindex="0">
     ${manual ? `<button class="drag" type="button" aria-label="Arrastrar para ordenar" title="Arrastrar">⠿</button>` : ''}
     ${thumb}
     <div class="card-main">
@@ -319,7 +366,7 @@ function renderFilters() {
     html += `<div class="filter-group"><div class="filter-label">Valoración mínima</div><div class="chips">
       ${[0, 3, 4, 5].map(v => `<button type="button" class="chip ${f.minRating === v ? 'on' : ''}" data-rating="${v}">${v ? '★'.repeat(v) + (v < 5 ? '+' : '') : 'Todas'}</button>`).join('')}
     </div></div>`;
-    html += group('again', '¿Volverías?', uniq(p => p.review?.again || '—'), v => AGAIN[v] || 'Sin indicar');
+    html += group('again', '¿Volveríais?', uniq(p => p.review?.again || '—'), v => AGAIN[v] || 'Sin indicar');
   }
   if (!items.length) html = '<p class="muted small">Añade sitios para poder filtrarlos.</p>';
   html += `<div class="filters-foot"><button type="button" class="btn btn-ghost btn-sm" data-action="clear-filters">Quitar filtros</button></div>`;
@@ -336,9 +383,35 @@ function openSheet(html) {
 function closeSheet() { if (sheet().open) sheet().close(); }
 
 // ---------- Añadir ----------
-function showAdd(prefillUrl = '', prefillText = '') {
+let lastResults = [];
+
+function showAdd(mode = 'video', prefillUrl = '', prefillText = '') {
+  const tabs = `<div class="mode-tabs" role="tablist">
+    <button type="button" class="${mode === 'video' ? 'on' : ''}" data-mode="video">🎬 Desde un vídeo</button>
+    <button type="button" class="${mode === 'name' ? 'on' : ''}" data-mode="name">🔎 Por nombre</button>
+  </div>`;
+
+  if (mode === 'name') {
+    openSheet(`
+      <h2>Añadir sitio</h2>${tabs}
+      <form id="name-form">
+        <label class="field">Nombre del sitio y ciudad
+          <div class="search-row">
+            <input name="q" required placeholder="Casa Lucio Madrid" autocomplete="off" value="${esc(prefillText)}">
+            <button class="btn btn-primary" type="submit">Buscar</button>
+          </div>
+        </label>
+      </form>
+      <div id="name-status" class="status-line" hidden><span class="spinner"></span><span>Buscando…</span></div>
+      <ul id="results" class="results"></ul>
+      <div id="name-foot" class="sheet-actions" hidden></div>
+      <p class="attrib">${ATTRIBUTION_HTML}</p>`);
+    setTimeout(() => $('#name-form [name=q]')?.focus(), 50);
+    return;
+  }
+
   openSheet(`
-    <h2>Añadir sitio</h2>
+    <h2>Añadir sitio</h2>${tabs}
     <form id="add-form">
       <label class="field">Enlace del vídeo (Reel, TikTok, Short…)
         <input type="url" name="url" required placeholder="https://www.instagram.com/reel/…" value="${esc(prefillUrl)}" inputmode="url" autocomplete="off">
@@ -346,7 +419,6 @@ function showAdd(prefillUrl = '', prefillText = '') {
       <label class="field">Descripción del vídeo <span class="help">Opcional. Útil en Instagram, que no deja leerla: cópiala y pégala aquí.</span>
         <textarea name="caption" placeholder="📍 Nombre del sitio, Ciudad…">${esc(prefillText)}</textarea>
       </label>
-      ${getApiKey() ? '' : `<p class="note">Sin clave de API la app solo lee la descripción y tú completas el resto. Puedes añadir una clave en <a href="#ajustes" data-close>Ajustes</a> para que la IA busque el sitio por ti.</p>`}
       <div id="add-status" class="status-line" hidden><span class="spinner"></span><span></span></div>
       <div class="sheet-actions">
         <button class="btn btn-primary" type="submit">Analizar vídeo</button>
@@ -354,6 +426,33 @@ function showAdd(prefillUrl = '', prefillText = '') {
       </div>
     </form>`);
   setTimeout(() => $('#add-form [name=url]')?.focus(), 50);
+}
+
+async function searchByName(form) {
+  const q = form.q.value.trim();
+  const status = $('#name-status');
+  const list = $('#results');
+  const foot = $('#name-foot');
+  status.hidden = false;
+  list.innerHTML = '';
+  try {
+    lastResults = await searchPlaces(q);
+    list.innerHTML = lastResults.length
+      ? lastResults.map((r, i) => `<li><button type="button" class="result" data-result="${i}">
+          <span class="r-name">${KIND_EMOJI[r.kind] || '📍'} ${esc(r.name)}</span>
+          <span class="r-meta">${esc([r.kind, r.cuisine].filter(Boolean).join(' · '))}</span>
+          <span class="r-addr">${esc(r.label)}</span>
+        </button></li>`).join('')
+      : `<li class="muted">No se ha encontrado nada. Prueba a añadir la ciudad o revisa el nombre.</li>`;
+  } catch (e) {
+    list.innerHTML = `<li class="note">${esc(e.message)}</li>`;
+  } finally {
+    status.hidden = true;
+  }
+  foot.hidden = false;
+  foot.innerHTML = `
+    <a class="btn btn-sm" href="https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(q)}" target="_blank" rel="noopener">¿No aparece? Buscar en Google Maps</a>
+    <button class="btn btn-ghost btn-sm" type="button" data-action="manual-name">Rellenar a mano</button>`;
 }
 
 function setStatus(msg) {
@@ -365,6 +464,17 @@ function setStatus(msg) {
 
 function getApiKey() { return store.get('ms.apiKey', ''); }
 function getModel() { return store.get('ms.model', 'claude-opus-5-5'); }
+
+/** Completa con OpenStreetMap los datos que falten. Devuelve true si encontró el sitio. */
+async function completeWithOsm(data) {
+  if (!data.name || data.address) return false;
+  const o = await findPlace(data.name, data.city);
+  if (!o) return false;
+  for (const k of ['address', 'area', 'city', 'website', 'social', 'cuisine']) if (!data[k] && o[k]) data[k] = o[k];
+  if ((!data.kind || data.kind === 'Restaurante') && o.kind) data.kind = o.kind;
+  Object.assign(data, { lat: o.lat, lon: o.lon, osm: o.osm });
+  return true;
+}
 
 async function analyze(form) {
   const url = form.url.value.trim();
@@ -378,28 +488,33 @@ async function analyze(form) {
     const meta = await fetchVideoMeta(url);
     const caption = pasted || meta.caption;
     let data;
-    let note = '';
+    const notes = [];
 
     if (getApiKey()) {
       setStatus('Buscando el sitio con IA… (puede tardar un poco)');
       try {
         data = await claudeExtract({ url, caption, author: meta.author }, { apiKey: getApiKey(), model: getModel() });
-        if (data.confidence === 'baja') note = 'La IA no está segura de estos datos: revísalos.';
+        if (data.confidence === 'baja') notes.push('La IA no está segura de estos datos: revísalos.');
       } catch (e) {
         console.error(e);
-        note = 'No se pudo usar la IA: ' + friendlyApiError(e) + ' Se han rellenado los datos a partir de la descripción.';
+        notes.push('No se pudo usar la IA: ' + friendlyApiError(e));
         data = heuristicParse(caption, meta.author);
       }
     } else {
       data = heuristicParse(caption, meta.author);
-      note = caption ? 'Datos sacados de la descripción del vídeo: revísalos y completa lo que falte.'
-        : 'No se pudo leer la descripción del vídeo. Pégala en el paso anterior o completa los datos a mano.';
+      if (!caption) notes.push('No se pudo leer la descripción del vídeo. Pégala en el paso anterior o completa los datos a mano.');
+      else notes.push('Datos sacados de la descripción del vídeo: revísalos.');
     }
-    if (dup) note = `Ojo: ya tienes guardado este vídeo como «${dup.name}». ` + note;
+
+    if (data.name && !data.address) {
+      setStatus('Buscando la dirección en OpenStreetMap…');
+      if (await completeWithOsm(data)) notes.push('Dirección encontrada en OpenStreetMap.');
+    }
+    if (dup) notes.unshift(`Ojo: ya tenéis guardado este vídeo como «${dup.name}».`);
 
     setStatus('Guardando miniatura…');
     const thumbnail = await thumbnailToDataUrl(meta.thumbnail);
-    showForm(null, { ...data, url, caption, author: meta.author, thumbnail, platform: detectPlatform(url) }, note);
+    showForm(null, { ...data, url, caption, author: meta.author, thumbnail, platform: detectPlatform(url) }, notes.join(' '));
   } catch (e) {
     console.error(e);
     setStatus('');
@@ -421,8 +536,9 @@ function showForm(place, prefill = {}, note = '') {
   openSheet(`
     <h2>${isNew ? 'Revisa y guarda' : 'Editar sitio'}</h2>
     ${note ? `<p class="note">${esc(note)}</p>` : ''}
-    <form id="place-form" data-id="${isNew ? '' : p.id}">
+    <form id="place-form" data-id="${isNew ? '' : esc(p.id)}">
       ${p.thumbnail ? `<img class="detail-hero" src="${esc(p.thumbnail)}" alt="" referrerpolicy="no-referrer" onerror="this.remove()">` : ''}
+      <input type="hidden" name="lat" value="${esc(p.lat ?? '')}"><input type="hidden" name="lon" value="${esc(p.lon ?? '')}"><input type="hidden" name="osm" value="${esc(p.osm ?? '')}">
       <label class="field">Nombre *<input name="name" required value="${esc(p.name)}" autocomplete="off"></label>
       <div class="grid-2">
         <label class="field">Tipo de sitio
@@ -434,7 +550,10 @@ function showForm(place, prefill = {}, note = '') {
         </label>
       </div>
       <div class="field">Precio por persona <span class="help">€ &lt;15 · €€ 15-30 · €€€ 30-60 · €€€€ &gt;60</span>${priceSeg('price', p.price)}</div>
-      <label class="field">Dirección<input name="address" value="${esc(p.address)}" autocomplete="off"></label>
+      <div class="field-row">
+        <label class="field">Dirección<input name="address" value="${esc(p.address)}" autocomplete="off"></label>
+        <button class="btn btn-sm" type="button" data-action="osm-fill" style="margin-bottom:12px" title="Buscar la dirección en OpenStreetMap a partir del nombre y la ciudad">📍 Buscar</button>
+      </div>
       <div class="grid-2">
         <label class="field">Barrio / zona<input name="area" value="${esc(p.area)}" autocomplete="off"></label>
         <label class="field">Ciudad<input name="city" value="${esc(p.city)}" autocomplete="off"></label>
@@ -449,26 +568,45 @@ function showForm(place, prefill = {}, note = '') {
         <label class="field">Web<input name="website" value="${esc(p.website)}" inputmode="url"></label>
         <label class="field">Enlace del vídeo<input name="url" value="${esc(p.url)}" inputmode="url"></label>
       </div>
-      <label class="field">Notas personales<textarea name="notes" placeholder="Reservar con antelación, ir con…">${esc(p.notes)}</textarea></label>
-      ${isNew ? `<label class="row small"><input type="checkbox" name="tried" style="width:auto"> Ya lo he probado (escribir reseña ahora)</label>` : ''}
+      <label class="field">Notas<textarea name="notes" placeholder="Reservar con antelación, ir con…">${esc(p.notes)}</textarea></label>
+      ${isNew ? `<label class="row small"><input type="checkbox" name="tried" style="width:auto"> Ya lo hemos probado (escribir reseña ahora)</label>` : ''}
       <div class="sheet-actions">
         <button class="btn btn-primary" type="submit">Guardar</button>
         <button class="btn btn-ghost" type="button" data-close>Cancelar</button>
       </div>
+      ${p.osm || p.lat ? `<p class="attrib">${ATTRIBUTION_HTML}</p>` : ''}
     </form>`);
   sheet()._prefill = isNew ? prefill : null;
 }
 
-async function submitPlace(form) {
+async function osmFill(btn) {
+  const form = btn.closest('form');
+  const name = form.name.value.trim();
+  if (!name) { toast('Escribe primero el nombre del sitio'); return; }
+  btn.disabled = true;
+  const o = await findPlace(name, form.city.value.trim());
+  btn.disabled = false;
+  if (!o) { toast('No se ha encontrado en OpenStreetMap. Prueba a escribir la ciudad.', 3500); return; }
+  form.address.value = o.address || form.address.value;
+  form.area.value = o.area || form.area.value;
+  form.city.value = o.city || form.city.value;
+  if (!form.website.value && o.website) form.website.value = o.website;
+  if (!form.cuisine.value && o.cuisine) form.cuisine.value = o.cuisine;
+  form.lat.value = o.lat ?? ''; form.lon.value = o.lon ?? ''; form.osm.value = o.osm || '';
+  if (!form.querySelector('.attrib')) form.insertAdjacentHTML('beforeend', `<p class="attrib">${ATTRIBUTION_HTML}</p>`);
+  toast('Dirección de OpenStreetMap: ' + (o.label || '').split(',').slice(0, 4).join(','), 4000);
+}
+
+function submitPlace(form) {
   const fd = new FormData(form);
   const id = form.dataset.id;
   const existing = id ? state.places.find(x => x.id === id) : null;
   const prefill = sheet()._prefill || {};
   const tried = fd.get('tried') === 'on';
   const p = existing ? { ...existing } : {
-    id: uid(), createdAt: Date.now(), status: tried ? 'probados' : 'pendientes',
+    id: uid(), createdAt: Date.now(), createdBy: me(), status: tried ? 'probados' : 'pendientes',
     caption: prefill.caption || '', author: prefill.author || '', thumbnail: prefill.thumbnail || '',
-    photoIds: [], review: null,
+    photoIds: [], cover: '', review: null,
   };
   if (!existing) p.order = nextOrder(p.status);
   Object.assign(p, {
@@ -486,9 +624,12 @@ async function submitPlace(form) {
     website: fd.get('website').trim(),
     url: fd.get('url').trim(),
     notes: fd.get('notes').trim(),
+    lat: Number(fd.get('lat')) || null,
+    lon: Number(fd.get('lon')) || null,
+    osm: fd.get('osm') || '',
   });
-  p.platform = detectPlatform(p.url);
-  await savePlace(p);
+  p.platform = p.url ? detectPlatform(p.url) : '';
+  savePlace(p);
   if (tried && !existing) {
     location.hash = '#probados';
     showReview(p.id);
@@ -505,6 +646,18 @@ async function submitPlace(form) {
 }
 
 // ---------- Detalle ----------
+function photoImg(ph, alt) {
+  return `<div class="ph"><img src="${esc(ph.thumb || ph.url)}" alt="${esc(alt)}" data-zoom data-gid="${esc(ph.gid || '')}" data-owner="${esc(ph.gOwner || '')}"></div>`;
+}
+
+async function loadPhotos(place) {
+  if (!place.photoIds?.length) return [];
+  let list = [];
+  try { list = await cloud.photos(place.id); } catch (e) { console.error(e); }
+  const order = new Map(place.photoIds.map((id, i) => [id, i]));
+  return list.filter(x => order.has(x.id)).sort((a, b) => order.get(a.id) - order.get(b.id));
+}
+
 async function showDetail(id) {
   const p = state.places.find(x => x.id === id);
   if (!p) return;
@@ -517,6 +670,7 @@ async function showDetail(id) {
     ['Instagram', p.social ? `<a href="${esc(safeHref(p.social))}" target="_blank" rel="noopener">${esc(p.social)}</a>` : '', true],
     ['Web', p.website ? `<a href="${esc(safeHref(p.website))}" target="_blank" rel="noopener">${esc(p.website.replace(/^https?:\/\//, ''))}</a>` : '', true],
   ].filter(([, v]) => v);
+  const albumUrl = state.members?.albumUrl;
 
   openSheet(`
     ${p.thumbnail ? `<img class="detail-hero" src="${esc(p.thumbnail)}" alt="" referrerpolicy="no-referrer" onerror="this.remove()">` : ''}
@@ -526,12 +680,12 @@ async function showDetail(id) {
     ${p.dishes?.length ? `<div class="filter-label">Platos a probar</div><div class="tagline">${p.dishes.map(d => `<span class="tag">${esc(d)}</span>`).join('')}</div>` : ''}
     ${p.notes ? `<div class="filter-label" style="margin-top:10px">Notas</div><p class="review-text">${esc(p.notes)}</p>` : ''}
     <div class="row" style="margin-top:12px">
-      <a class="btn btn-sm" href="${esc(mapsUrl(p))}" target="_blank" rel="noopener">🗺️ Ver en mapa</a>
+      <a class="btn btn-sm" href="${esc(mapsUrl(p))}" target="_blank" rel="noopener">🗺️ Google Maps</a>
       ${p.url ? `<a class="btn btn-sm" href="${esc(safeHref(p.url))}" target="_blank" rel="noopener">▶️ Ver vídeo (${esc(p.platform || 'enlace')})</a>` : ''}
     </div>
     ${r ? `<div class="review-box">
       <div class="row" style="justify-content:space-between">
-        <strong>Mi reseña</strong>
+        <strong>Nuestra reseña</strong>
         <span class="stars" aria-label="${r.rating} de 5">${starsTxt(r.rating)}</span>
       </div>
       <div class="card-meta" style="margin-top:4px">
@@ -542,54 +696,57 @@ async function showDetail(id) {
       ${r.highlights ? `<div class="tagline">${r.highlights.split(',').map(s => s.trim()).filter(Boolean).map(d => `<span class="tag">👍 ${esc(d)}</span>`).join('')}</div>` : ''}
       ${r.text ? `<p class="review-text">${esc(r.text)}</p>` : ''}
       <div class="gallery" id="detail-gallery"></div>
+      ${albumUrl && p.photoIds?.length ? `<p class="small"><a href="${esc(safeHref(albumUrl))}" target="_blank" rel="noopener">Ver fotos originales en el álbum compartido</a></p>` : ''}
+      ${r.updatedBy ? `<p class="edited-by">Última edición: ${esc(personName(r.updatedBy))} · ${esc(fmtDate(r.updatedAt))}</p>` : ''}
     </div>` : ''}
+    <p class="edited-by">Añadido por ${esc(personName(p.createdBy))}${p.createdAt ? ' · ' + esc(fmtDate(p.createdAt)) : ''}</p>
     <div class="sheet-actions">
-      <button class="btn btn-primary" type="button" data-action="review" data-id="${p.id}">${r ? '✏️ Editar reseña' : '⭐ Ya lo he probado'}</button>
-      <button class="btn" type="button" data-action="edit" data-id="${p.id}">Editar datos</button>
-      ${p.status === 'probados' ? `<button class="btn btn-ghost" type="button" data-action="to-pending" data-id="${p.id}">Mover a pendientes</button>` : ''}
+      <button class="btn btn-primary" type="button" data-action="review" data-id="${esc(p.id)}">${r ? '✏️ Editar reseña' : '⭐ Ya lo hemos probado'}</button>
+      <button class="btn" type="button" data-action="edit" data-id="${esc(p.id)}">Editar datos</button>
+      ${p.status === 'probados' ? `<button class="btn btn-ghost" type="button" data-action="to-pending" data-id="${esc(p.id)}">Mover a pendientes</button>` : ''}
       <span class="spacer"></span>
-      <button class="btn btn-danger" type="button" data-action="delete" data-id="${p.id}">Eliminar</button>
+      <button class="btn btn-danger" type="button" data-action="delete" data-id="${esc(p.id)}">Eliminar</button>
     </div>`);
 
   if (r && p.photoIds?.length) {
-    const urls = await Promise.all(p.photoIds.map(photoUrl));
+    const photos = await loadPhotos(p);
     const g = $('#detail-gallery');
-    if (g) g.innerHTML = p.photoIds.map((pid, i) => urls[i] ? `<div class="ph"><img src="${urls[i]}" alt="Foto de la reseña" data-zoom data-photo="${pid}"></div>` : '').join('');
+    if (g) g.innerHTML = photos.map(ph => photoImg(ph, 'Foto de la reseña')).join('');
   }
 }
 
 // ---------- Visor ----------
-// Muestra al momento la copia local y, si la foto está en Google Fotos y hay sesión, la cambia por la original.
-async function openLightbox(localSrc, photoId) {
-  const img = $('#lightbox-img');
-  img.onerror = null;
-  img.src = localSrc;
+// Muestra la miniatura y, si la foto la subiste tú a Google Fotos y hay sesión, la cambia por la original.
+async function openLightbox(img) {
+  const box = $('#lightbox-img');
+  const thumb = img.src;
+  box.src = thumb;
   $('#lightbox').showModal();
-  if (!photoId || !gp.enabled() || !gp.hasToken()) return;
+  const gid = img.dataset.gid;
+  if (!gid || img.dataset.owner !== myEmail() || !gp.enabled() || !gp.hasToken()) return;
   try {
-    const rec = await db.get('photos', photoId);
-    if (!rec?.gid) return;
-    const urls = await gp.baseUrls([rec.gid]);
-    if (!urls[rec.gid] || !$('#lightbox').open) return;
+    const urls = await gp.baseUrls([gid]);
+    if (!urls[gid] || !$('#lightbox').open) return;
     const hi = new Image();
-    hi.onload = () => { if (img.src === localSrc) img.src = hi.src; };
-    hi.src = urls[rec.gid] + '=w2048-h2048';
-  } catch { /* se queda la copia local */ }
+    hi.onload = () => { if (box.src === thumb) box.src = hi.src; };
+    hi.src = urls[gid] + '=w2048-h2048';
+  } catch { /* se queda la miniatura */ }
 }
 
-// ---------- Reseña ----------
-let reviewDraft = null; // { placeId, rating, photos: [{id, url, blob?, isNew}], removed: [] }
+// ---------- Reseña conjunta ----------
+let reviewDraft = null; // { placeId, rating, photos: [...], removed: [...] }
 
 async function showReview(id) {
   const p = state.places.find(x => x.id === id);
   if (!p) return;
   const r = p.review || {};
-  const existing = await Promise.all((p.photoIds || []).map(async pid => ({ id: pid, url: await photoUrl(pid) })));
-  reviewDraft = { placeId: id, rating: r.rating || 0, photos: existing.filter(x => x.url), removed: [] };
+  const existing = await loadPhotos(p);
+  reviewDraft = { placeId: id, rating: r.rating || 0, photos: existing, removed: [] };
   const today = new Date().toISOString().slice(0, 10);
 
   openSheet(`
     <h2>Reseña: ${esc(p.name)}</h2>
+    ${r.updatedBy ? `<p class="edited-by">Última edición: ${esc(personName(r.updatedBy))} · ${esc(fmtDate(r.updatedAt))}</p>` : ''}
     <form id="review-form">
       <div class="field">Valoración *
         <div class="star-input" id="star-input" role="radiogroup" aria-label="Valoración">
@@ -600,25 +757,26 @@ async function showReview(id) {
         <label class="field">Fecha de la visita<input type="date" name="visitDate" value="${esc(r.visitDate || today)}"></label>
         <label class="field">Gasto por persona (€)<input type="number" name="spent" min="0" step="1" inputmode="numeric" value="${esc(r.spent ?? '')}"></label>
       </div>
-      <div class="field">¿Volverías?
+      <div class="field">¿Volveríais?
         <div class="seg">
-          ${Object.entries(AGAIN).map(([k, l]) => `<input type="radio" id="again-${k}" name="again" value="${k}" ${r.again === k ? 'checked' : ''}><label for="again-${k}">${l.replace(' volvería', '').replace('Volvería', 'Sí')}</label>`).join('')}
+          ${Object.entries(AGAIN).map(([k, l]) => `<input type="radio" id="again-${k}" name="again" value="${k}" ${r.again === k ? 'checked' : ''}><label for="again-${k}">${{ si: 'Sí', quiza: 'Quizá', no: 'No' }[k]}</label>`).join('')}
         </div>
       </div>
       <label class="field">Lo mejor <span class="help">Platos o cosas destacadas, separadas por comas</span>
         <input name="highlights" value="${esc(r.highlights || '')}" placeholder="Croquetas, el servicio…">
       </label>
-      <label class="field">Tu reseña<textarea name="text" rows="5" placeholder="¿Qué tal fue?">${esc(r.text || '')}</textarea></label>
+      <label class="field">Reseña<textarea name="text" rows="5" placeholder="¿Qué tal fue?">${esc(r.text || '')}</textarea></label>
       <div class="field">Fotos
         <div class="row">
           <label class="btn btn-sm" for="photo-input">📷 Añadir fotos</label>
           <input id="photo-input" type="file" accept="image/*" multiple hidden>
         </div>
         <div class="gallery" id="review-gallery"></div>
+        ${gp.enabled() ? '' : `<span class="help">Sin Google Fotos conectado solo se guarda la versión reducida de las fotos (Ajustes).</span>`}
       </div>
       <div class="sheet-actions">
         <button class="btn btn-primary" type="submit">Guardar reseña</button>
-        <button class="btn btn-ghost" type="button" data-action="detail" data-id="${p.id}">Cancelar</button>
+        <button class="btn btn-ghost" type="button" data-action="detail" data-id="${esc(p.id)}">Cancelar</button>
       </div>
     </form>`);
   paintStars();
@@ -627,8 +785,7 @@ async function showReview(id) {
 
 function paintStars() {
   $$('#star-input [data-star]').forEach(b => {
-    const on = Number(b.dataset.star) <= reviewDraft.rating;
-    b.classList.toggle('on', on);
+    b.classList.toggle('on', Number(b.dataset.star) <= reviewDraft.rating);
     b.setAttribute('aria-checked', Number(b.dataset.star) === reviewDraft.rating);
   });
 }
@@ -637,67 +794,71 @@ function paintReviewGallery() {
   const g = $('#review-gallery');
   if (!g) return;
   g.innerHTML = reviewDraft.photos.map((ph, i) => `
-    <div class="ph"><img src="${ph.url}" alt="Foto ${i + 1}" data-zoom data-photo="${ph.isNew ? '' : ph.id}">
+    <div class="ph"><img src="${esc(ph.url || ph.thumb)}" alt="Foto ${i + 1}" data-zoom data-gid="${esc(ph.gid || '')}" data-owner="${esc(ph.gOwner || '')}">
     <button type="button" class="rm" data-rm-photo="${i}" aria-label="Quitar foto">×</button></div>`).join('');
 }
 
 async function addReviewPhotos(files) {
   for (const f of files) {
-    const blob = await compressImage(f);
-    reviewDraft.photos.push({ id: uid(), url: URL.createObjectURL(blob), blob, isNew: true });
+    const full = await compressImage(f, 1600, 0.85);
+    reviewDraft.photos.push({ id: uid(), url: URL.createObjectURL(full), blob: full, thumb: await makeThumb(full), isNew: true });
   }
   paintReviewGallery();
 }
 
 async function submitReview(form) {
   if (!reviewDraft.rating) { toast('Elige una valoración de 1 a 5 estrellas'); return; }
-  const newPhotos = reviewDraft.photos.filter(x => x.isNew);
+  const draft = reviewDraft;
+  const newPhotos = draft.photos.filter(x => x.isNew);
+  const myRemoved = draft.removed.filter(x => x.gid && x.gOwner === myEmail());
   // Pedir el token ANTES de cualquier await para que el navegador no bloquee la ventana de Google.
-  const useGoogle = gp.enabled() && (newPhotos.length || reviewDraft.removed.length);
+  const useGoogle = gp.enabled() && (newPhotos.length || myRemoved.length);
   const tokenReady = useGoogle && !gp.hasToken() ? gp.requestToken('').catch(e => e) : Promise.resolve();
 
-  const p = { ...state.places.find(x => x.id === reviewDraft.placeId) };
+  const base = state.places.find(x => x.id === draft.placeId);
+  if (!base) return;
+  const p = { ...base };
   const fd = new FormData(form);
   const btn = form.querySelector('[type=submit]');
   btn.disabled = true;
 
-  const newRecords = newPhotos.map(ph => ({ id: ph.id, placeId: p.id, blob: ph.blob, createdAt: Date.now(), pending: gp.enabled() }));
-  for (const rec of newRecords) await db.put('photos', rec);
-  newPhotos.forEach(ph => urlCache.set(ph.id, ph.url));
-
-  const removedRecords = await Promise.all(reviewDraft.removed.map(pid => db.get('photos', pid)));
-  for (const pid of reviewDraft.removed) {
-    await db.del('photos', pid);
-    const u = urlCache.get(pid);
-    if (u) URL.revokeObjectURL(u);
-    urlCache.delete(pid);
+  for (const ph of newPhotos) {
+    cloud.savePhoto(p.id, { id: ph.id, thumb: ph.thumb, gid: '', gOwner: '', by: me(), createdAt: Date.now() }).catch(onWriteError);
+    if (gp.enabled()) await db.put('uploads', { id: ph.id, placeId: p.id, blob: ph.blob });
   }
-  p.photoIds = reviewDraft.photos.map(x => x.id);
+  for (const ph of draft.removed) {
+    cloud.deletePhoto(p.id, ph.id).catch(onWriteError);
+    db.del('uploads', ph.id).catch(() => {});
+  }
+  p.photoIds = draft.photos.map(x => x.id);
+  p.cover = draft.photos[0] ? await makeCover(draft.photos[0].thumb) : '';
   p.review = {
-    rating: reviewDraft.rating,
+    rating: draft.rating,
     visitDate: fd.get('visitDate') || '',
     spent: fd.get('spent') ? Number(fd.get('spent')) : null,
     again: fd.get('again') || '',
     highlights: fd.get('highlights').trim(),
     text: fd.get('text').trim(),
+    updatedBy: me(),
     updatedAt: Date.now(),
   };
   const wasPending = p.status !== 'probados';
   if (wasPending) { p.status = 'probados'; p.order = nextOrder('probados'); }
-  await savePlace(p);
+  savePlace(p);
   reviewDraft = null;
+  newPhotos.forEach(ph => URL.revokeObjectURL(ph.url));
 
   const msgs = wasPending ? ['¡Movido a Probados!'] : [];
   if (useGoogle) {
     btn.textContent = 'Subiendo fotos…';
     const tokErr = await tokenReady;
     if (tokErr instanceof Error) {
-      if (newRecords.length) msgs.push('Las fotos se subirán a Google Fotos al sincronizar (Ajustes).');
+      if (newPhotos.length) msgs.push('Las fotos originales se subirán a Google Fotos al sincronizar (Ajustes).');
     } else {
       try {
-        await removeFromGoogle(removedRecords);
-        const n = await uploadRecords(newRecords);
-        if (n < newRecords.length) msgs.push(`Subidas ${n} de ${newRecords.length} fotos; el resto queda pendiente (Ajustes).`);
+        if (myRemoved.length) await gp.removeFromAlbum(myRemoved.map(x => x.gid)).catch(() => {});
+        const n = await uploadPending(newPhotos.map(x => x.id));
+        if (n < newPhotos.length) msgs.push(`Subidas ${n} de ${newPhotos.length} fotos a Google Fotos; el resto queda pendiente (Ajustes).`);
         else if (n) msgs.push(`${n} ${n === 1 ? 'foto subida' : 'fotos subidas'} a Google Fotos.`);
       } catch (e) {
         msgs.push(`No se pudieron subir las fotos (${e.message}). Quedan pendientes en Ajustes.`);
@@ -709,13 +870,48 @@ async function submitReview(form) {
   showDetail(p.id);
 }
 
-// ---------- Ajustes / copias ----------
-function renderSettings() {
-  $('#count-pendientes').textContent = state.places.filter(p => p.status === 'pendientes').length;
-  $('#count-probados').textContent = state.places.filter(p => p.status === 'probados').length;
-  $('#api-key').value = getApiKey();
-  $('#api-model').value = getModel();
-  renderGooglePanel();
+// ---------- Google Fotos ----------
+function photoDescription(place) {
+  const r = place.review;
+  return [place.name, [place.area, place.city].filter(Boolean).join(', '), r?.rating ? starsTxt(r.rating) : '', 'Mis Sitios']
+    .filter(Boolean).join(' · ');
+}
+
+/** Sube a Google Fotos las fotos pendientes de este dispositivo (todas o las indicadas). Devuelve cuántas subió. */
+async function uploadPending(onlyIds = null) {
+  let recs = await db.all('uploads');
+  if (onlyIds) recs = recs.filter(r => onlyIds.includes(r.id));
+  // Fotos de sitios que ya no existen: se descartan
+  for (const r of recs.filter(r => !state.places.some(p => p.id === r.placeId))) await db.del('uploads', r.id);
+  recs = recs.filter(r => state.places.some(p => p.id === r.placeId));
+  if (!recs.length) return 0;
+  const items = recs.map(rec => {
+    const place = state.places.find(p => p.id === rec.placeId);
+    const ext = ((rec.blob.type || 'image/jpeg').split('/')[1] || 'jpg').replace('jpeg', 'jpg');
+    return { blob: rec.blob, fileName: `${(place.name || 'foto').replace(/[^\p{L}\d]+/gu, '-')}-${rec.id.slice(0, 6)}.${ext}`, description: photoDescription(place) };
+  });
+  const ids = await gp.upload(items);
+  let n = 0;
+  for (let i = 0; i < recs.length; i++) {
+    if (!ids[i]) continue;
+    cloud.updatePhoto(recs[i].placeId, recs[i].id, { gid: ids[i], gOwner: myEmail() }).catch(onWriteError);
+    await db.del('uploads', recs[i].id);
+    n++;
+  }
+  return n;
+}
+
+/** Debe llamarse desde un clic: puede abrir la ventana de Google. */
+async function syncPending() {
+  try {
+    if (!gp.hasToken()) await gp.requestToken('');
+    const total = (await db.all('uploads')).length;
+    const n = await uploadPending();
+    toast(n === total ? `${n} fotos subidas a Google Fotos` : `Subidas ${n} de ${total} fotos. Vuelve a intentarlo con las demás.`);
+  } catch (e) {
+    toast('No se pudieron subir: ' + e.message, 4000);
+  }
+  if (state.tab === 'ajustes') renderGooglePanel();
 }
 
 async function renderGooglePanel() {
@@ -723,9 +919,9 @@ async function renderGooglePanel() {
   if (document.activeElement !== clientInput) clientInput.value = gp.clientId();
   const enabled = gp.enabled();
   const album = gp.album();
-  const pendingCount = (await pendingRecords()).length;
+  const pendingCount = (await db.all('uploads')).length;
   const status = !gp.clientId() ? 'Sin configurar.'
-    : !enabled ? 'No conectado. Las fotos se guardan solo en este dispositivo.'
+    : !enabled ? 'No conectado. Solo se guardan las miniaturas en la lista.'
       : gp.hasToken() ? '✅ Conectado.' : '✅ Activado. Al subir fotos puede pedirte iniciar sesión de nuevo.';
   $('#gp-status').textContent = status + (pendingCount ? ` ${pendingCount} ${pendingCount === 1 ? 'foto pendiente' : 'fotos pendientes'} de subir.` : '');
   $('#gp-connect').hidden = enabled;
@@ -743,11 +939,7 @@ async function connectGoogle() {
   btn.disabled = true;
   try {
     await gp.connect();
-    // Las fotos que ya tenías solo en el dispositivo pasan a la cola de subida
-    const local = (await db.all('photos')).filter(r => !r.gid && !r.pending);
-    for (const r of local) await db.put('photos', { ...r, pending: true });
-    const pend = await pendingRecords();
-    const n = pend.length ? await uploadRecords(pend) : 0;
+    const n = await uploadPending();
     toast(n ? `Conectado. ${n} fotos subidas al álbum «Mis Sitios».` : 'Google Fotos conectado. Álbum «Mis Sitios» listo.', 4000);
   } catch (e) {
     toast('No se pudo conectar: ' + e.message, 5000);
@@ -757,18 +949,120 @@ async function connectGoogle() {
   }
 }
 
-const blobToDataUrl = (blob) => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsDataURL(blob); });
+// ---------- Ajustes ----------
+function renderSettings() {
+  renderCounts();
+  $('#account-line').textContent = state.user ? `Conectado como ${state.user.name ? state.user.name + ' · ' : ''}${state.user.email}` : '';
+  $('#api-key').value = getApiKey();
+  $('#api-model').value = getModel();
+  renderMembers();
+  renderGooglePanel();
+  renderLegacy();
+}
+
+function inviteLink() {
+  const payload = { f: getConfig(), g: gp.clientId() || undefined };
+  const b64 = btoa(unescape(encodeURIComponent(JSON.stringify(payload)))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  return location.origin + location.pathname + '#join=' + b64;
+}
+
+function renderMembers() {
+  const body = $('#members-body');
+  if (!body) return;
+  const m = state.members;
+  const mine = myEmail().toLowerCase();
+  const isOwner = !m || (m.owner || '').toLowerCase() === mine;
+  const emails = m?.emails || [];
+  body.innerHTML = `
+    <p class="small">Propietario: <strong>${esc(m?.owner || (isOwner ? mine + ' (tú)' : '—'))}</strong></p>
+    ${!m ? `<p class="note small">Aún no hay lista de miembros. Si eres el propietario (el correo que pusiste en las reglas de Firestore), añade aquí a las demás personas.</p>` : ''}
+    <ul class="members">
+      ${emails.length ? emails.map(e => `<li><span>${esc(e)}</span>${isOwner ? `<button type="button" class="btn btn-ghost btn-sm" data-rm-member="${esc(e)}">Quitar</button>` : ''}</li>`).join('') : '<li class="muted">Nadie más todavía.</li>'}
+    </ul>
+    ${isOwner ? `
+      <form id="member-form" class="inline-field">
+        <input type="email" name="email" placeholder="correo@gmail.com" required autocomplete="off">
+        <button class="btn" type="submit">Añadir</button>
+      </form>
+      <label class="field">Enlace del álbum compartido de Google Fotos <span class="help">Compártelo desde Google Fotos y pega aquí el enlace para que aparezca en las reseñas.</span>
+        <div class="inline-field" style="margin:0">
+          <input id="album-url" value="${esc(m?.albumUrl || '')}" placeholder="https://photos.app.goo.gl/…" inputmode="url">
+          <button class="btn" type="button" data-action="save-album">Guardar</button>
+        </div>
+      </label>` : (m?.albumUrl ? `<p><a href="${esc(safeHref(m.albumUrl))}" target="_blank" rel="noopener">Abrir el álbum compartido</a></p>` : '')}
+    <div class="row">
+      <button class="btn btn-primary" type="button" data-action="copy-invite">Copiar enlace de invitación</button>
+    </div>
+    <p class="help small muted">El enlace configura la app en el otro móvil. No da acceso por sí solo: la persona tiene que estar en esta lista (y en «Usuarios de prueba» de Google Cloud).</p>`;
+}
+
+function saveMembers(next, okMsg) {
+  const data = { owner: state.members?.owner || myEmail(), emails: [], albumUrl: '', ...state.members, ...next };
+  state.members = data;
+  renderMembers();
+  cloud.saveMembers(data).then(() => toast(okMsg)).catch(e => {
+    toast(e?.code === 'permission-denied' ? 'Solo el propietario puede cambiar la lista de miembros.' : 'Error: ' + e.message, 4500);
+    loadMembers();
+  });
+}
+
+async function renderLegacy() {
+  const n = (await db.all('places')).length;
+  $('#legacy-panel').hidden = !n;
+  if (n) $('#legacy-text').textContent = `Hay ${n} ${n === 1 ? 'sitio guardado' : 'sitios guardados'} solo en este dispositivo (versión anterior de la app). Súbelos a la lista compartida para que los veáis los dos.`;
+}
+
+/** Convierte sitios y fotos del formato antiguo (solo local) a la lista compartida. */
+async function importLegacy(places, photos) {
+  let count = 0;
+  for (const old of places) {
+    const recs = photos.filter(r => r.placeId === old.id);
+    const order = new Map((old.photoIds || []).map((id, i) => [id, i]));
+    recs.sort((a, b) => (order.get(a.id) ?? 99) - (order.get(b.id) ?? 99));
+    const docs = [];
+    for (const r of recs) {
+      const thumb = await makeThumb(r.blob);
+      docs.push({ id: r.id, thumb, gid: r.gid || '', gOwner: r.gid ? myEmail() : '', by: me(), createdAt: r.createdAt || Date.now() });
+      if (r.pending || (!r.gid && r.blob.size > 200_000)) await db.put('uploads', { id: r.id, placeId: old.id, blob: r.blob });
+    }
+    docs.forEach(d => cloud.savePhoto(old.id, d).catch(onWriteError));
+    const p = {
+      ...old,
+      photoIds: docs.map(d => d.id),
+      cover: docs[0] ? await makeCover(docs[0].thumb) : '',
+      createdBy: old.createdBy || me(),
+      order: state.places.some(x => x.id === old.id) ? old.order : nextOrder(old.status),
+    };
+    if (p.review && !p.review.updatedBy) p.review.updatedBy = me();
+    savePlace(p);
+    count++;
+  }
+  return count;
+}
+
+async function migrateLegacy() {
+  const btn = $('#legacy-migrate');
+  btn.disabled = true;
+  try {
+    const places = await db.all('places');
+    const photos = await db.all('photos');
+    const n = await importLegacy(places, photos);
+    await db.clear('places'); await db.clear('photos');
+    toast(`${n} sitios subidos a la lista compartida`);
+  } catch (e) {
+    toast('No se pudieron subir: ' + e.message, 4000);
+  } finally {
+    btn.disabled = false;
+    renderSettings();
+  }
+}
 
 async function exportData() {
-  const photos = await db.all('photos');
-  const data = {
-    app: 'mis-sitios', version: 1, exportedAt: new Date().toISOString(),
-    places: state.places,
-    // Las fotos subidas a Google Fotos solo llevan su miniatura: la copia es mucho más ligera
-    photos: await Promise.all(photos.map(async ph => ({
-      id: ph.id, placeId: ph.placeId, createdAt: ph.createdAt, gid: ph.gid || '', pending: !!ph.pending, data: await blobToDataUrl(ph.blob),
-    }))),
-  };
+  const photos = [];
+  for (const p of state.places.filter(x => x.photoIds?.length)) {
+    (await loadPhotos(p)).forEach(ph => photos.push({ ...ph, placeId: p.id }));
+  }
+  const data = { app: 'mis-sitios', version: 2, exportedAt: new Date().toISOString(), places: state.places, photos };
   const blob = new Blob([JSON.stringify(data)], { type: 'application/json' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
@@ -781,24 +1075,44 @@ async function importData(file) {
   try {
     const data = JSON.parse(await file.text());
     if (data.app !== 'mis-sitios' || !Array.isArray(data.places)) throw new Error('El archivo no es una copia de Mis Sitios.');
-    if (!confirm(`Importar ${data.places.length} sitios? Los que ya existan se actualizarán.`)) return;
-    const photos = await Promise.all((data.photos || []).map(async ph => ({
-      id: ph.id, placeId: ph.placeId, createdAt: ph.createdAt, gid: ph.gid || undefined, pending: !!ph.pending,
-      blob: await (await fetch(ph.data)).blob(),
-    })));
-    await db.putMany('places', data.places);
-    if (photos.length) await db.putMany('photos', photos);
-    await loadPlaces();
+    if (!confirm(`¿Importar ${data.places.length} sitios a la lista compartida? Los que ya existan se sobrescribirán.`)) return;
+    if (data.version === 2) {
+      (data.photos || []).forEach(ph => { const { placeId, ...doc } = ph; cloud.savePhoto(placeId, doc).catch(onWriteError); });
+      data.places.forEach(p => upsertLocal(p));
+      await cloud.savePlaces(data.places);
+    } else {
+      // Copia de la versión anterior (fotos completas en base64)
+      const photos = await Promise.all((data.photos || []).map(async ph => ({
+        id: ph.id, placeId: ph.placeId, createdAt: ph.createdAt, gid: ph.gid || '', pending: !!ph.pending, blob: await dataUrlToBlob(ph.data),
+      })));
+      await importLegacy(data.places, photos);
+    }
     toast(`Importados ${data.places.length} sitios`);
-    route();
+    refreshView();
   } catch (e) {
     toast('No se pudo importar: ' + e.message, 4000);
   }
 }
 
+async function wipeDevice() {
+  const pending = (await db.all('uploads')).length;
+  const warn = pending ? `\n\nOjo: hay ${pending} fotos que aún no se han subido a Google Fotos y se perderán sus originales.` : '';
+  if (!confirm('Se borrarán de ESTE dispositivo la caché, los ajustes y las claves. La lista compartida no se toca.' + warn)) return;
+  for (const s of ['uploads', 'places', 'photos']) await db.clear(s).catch(() => {});
+  gp.disconnect();
+  try { Object.keys(localStorage).filter(k => k.startsWith('ms.')).forEach(k => localStorage.removeItem(k)); } catch { /* nada */ }
+  try { await cloud.signOut(); } catch { /* nada */ }
+  await cloud.clearLocalCache();
+  location.replace(location.pathname);
+}
+
 // ---------- Eventos ----------
 function bind() {
-  window.addEventListener('hashchange', () => { state.filtersOpen = false; route(); });
+  window.addEventListener('hashchange', () => {
+    if (location.hash.startsWith('#join=')) { handleJoinLink(); location.reload(); return; } // invitación con la app ya abierta
+    state.filtersOpen = false;
+    route();
+  });
   $('#btn-add').addEventListener('click', () => showAdd());
 
   $('#search').addEventListener('input', e => { state.search[state.tab] = e.target.value; renderList(); });
@@ -827,6 +1141,20 @@ function bind() {
     if (a) {
       const id = a.dataset.id;
       switch (a.dataset.action) {
+        case 'sign-in':
+          a.disabled = true;
+          cloud.signIn().catch(err => {
+            a.disabled = false;
+            if (err?.code !== 'auth/popup-closed-by-user' && err?.code !== 'auth/cancelled-popup-request') {
+              toast('No se pudo entrar: ' + (err?.code === 'auth/unauthorized-domain' ? 'este dominio no está autorizado en Firebase (ver README).' : err.message), 5000);
+            }
+          });
+          break;
+        case 'sign-out': await cloud.signOut(); break;
+        case 'reset-config':
+          e.preventDefault();
+          if (confirm('¿Cambiar la configuración de Firebase de este dispositivo?')) { setConfig(null); location.replace(location.pathname); }
+          break;
         case 'add': showAdd(); break;
         case 'manual': {
           const url = $('#add-form [name=url]')?.value.trim() || '';
@@ -834,6 +1162,8 @@ function bind() {
           showForm(null, { ...(caption ? heuristicParse(caption) : {}), url, caption, platform: detectPlatform(url) });
           break;
         }
+        case 'manual-name': showForm(null, { name: $('#name-form [name=q]')?.value.trim() || '' }); break;
+        case 'osm-fill': osmFill(a); break;
         case 'clear-filters': state.filters[state.tab] = emptyFilters(); state.search[state.tab] = ''; renderList(); break;
         case 'edit': showForm(state.places.find(p => p.id === id)); break;
         case 'review': showReview(id); break;
@@ -841,22 +1171,43 @@ function bind() {
         case 'to-pending': {
           const p = { ...state.places.find(x => x.id === id), status: 'pendientes' };
           p.order = nextOrder('pendientes');
-          await savePlace(p);
+          savePlace(p);
           closeSheet(); renderList(); toast('Movido a Pendientes (la reseña se conserva)');
           break;
         }
         case 'delete': {
           const p = state.places.find(x => x.id === id);
-          if (!confirm(`¿Eliminar «${p.name}» y sus fotos?`)) return;
-          const recs = await db.photosOf(id);
-          await db.del('places', id);
-          await db.delPhotosOf(id);
-          removeFromGoogle(recs);
+          if (!confirm(`¿Eliminar «${p.name}» de la lista? Se borrará para todos, con su reseña y fotos.`)) return;
           state.places = state.places.filter(x => x.id !== id);
           closeSheet(); renderList(); toast('Eliminado');
+          cloud.deletePlace(id).then(photos => {
+            photos.forEach(ph => db.del('uploads', ph.id).catch(() => {}));
+            const mine = photos.filter(ph => ph.gid && ph.gOwner === myEmail()).map(ph => ph.gid);
+            if (mine.length && gp.enabled() && gp.hasToken()) gp.removeFromAlbum(mine).catch(() => {});
+          }).catch(onWriteError);
           break;
         }
+        case 'copy-invite': {
+          const link = inviteLink();
+          try { await navigator.clipboard.writeText(link); toast('Enlace copiado. Envíaselo a la otra persona.'); } catch { prompt('Copia este enlace:', link); }
+          break;
+        }
+        case 'save-album': saveMembers({ albumUrl: $('#album-url').value.trim() }, 'Enlace del álbum guardado'); break;
       }
+      return;
+    }
+    const mode = e.target.closest('[data-mode]');
+    if (mode) { showAdd(mode.dataset.mode); return; }
+    const res = e.target.closest('[data-result]');
+    if (res) {
+      const r = lastResults[Number(res.dataset.result)];
+      if (r) showForm(null, { ...r }, 'Datos de OpenStreetMap: revísalos y completa el tipo de comida o el precio si faltan.');
+      return;
+    }
+    const rmMember = e.target.closest('[data-rm-member]');
+    if (rmMember) {
+      const em = rmMember.dataset.rmMember;
+      if (confirm(`¿Quitar el acceso a ${em}?`)) saveMembers({ emails: (state.members?.emails || []).filter(x => x !== em) }, 'Acceso retirado');
       return;
     }
     if (e.target.closest('[data-close]')) {
@@ -865,16 +1216,13 @@ function bind() {
       return;
     }
     const zoom = e.target.closest('[data-zoom]');
-    if (zoom) {
-      openLightbox(zoom.src, zoom.dataset.photo);
-      return;
-    }
+    if (zoom) { openLightbox(zoom); return; }
     const star = e.target.closest('[data-star]');
     if (star && reviewDraft) { reviewDraft.rating = Number(star.dataset.star); paintStars(); return; }
     const rm = e.target.closest('[data-rm-photo]');
     if (rm && reviewDraft) {
       const [ph] = reviewDraft.photos.splice(Number(rm.dataset.rmPhoto), 1);
-      if (!ph.isNew) reviewDraft.removed.push(ph.id); else URL.revokeObjectURL(ph.url);
+      if (ph.isNew) URL.revokeObjectURL(ph.url); else reviewDraft.removed.push(ph);
       paintReviewGallery();
       return;
     }
@@ -889,9 +1237,18 @@ function bind() {
 
   document.addEventListener('submit', e => {
     e.preventDefault();
-    if (e.target.id === 'add-form') analyze(e.target);
-    if (e.target.id === 'place-form') submitPlace(e.target);
-    if (e.target.id === 'review-form') submitReview(e.target);
+    const f = e.target;
+    if (f.id === 'add-form') analyze(f);
+    if (f.id === 'name-form') searchByName(f);
+    if (f.id === 'place-form') submitPlace(f);
+    if (f.id === 'review-form') submitReview(f);
+    if (f.id === 'setup-form') submitSetup(f);
+    if (f.id === 'member-form') {
+      const em = f.email.value.trim().toLowerCase();
+      const list = state.members?.emails || [];
+      if (em && !list.includes(em)) saveMembers({ emails: [...list, em] }, `${em} ya puede ver y editar la lista`);
+      f.reset();
+    }
   });
 
   document.addEventListener('change', e => {
@@ -899,7 +1256,6 @@ function bind() {
     if (e.target.id === 'import-file' && e.target.files[0]) { importData(e.target.files[0]); e.target.value = ''; }
   });
 
-  // Cerrar diálogos al pulsar fuera
   [$('#sheet'), $('#lightbox')].forEach(d => d.addEventListener('click', e => { if (e.target === d) d.close(); }));
 
   $('#save-settings').addEventListener('click', () => {
@@ -907,7 +1263,9 @@ function bind() {
     store.set('ms.model', $('#api-model').value);
     toast('Ajustes guardados');
   });
+  $('#sign-out').addEventListener('click', () => cloud.signOut());
   $('#export').addEventListener('click', exportData);
+  $('#legacy-migrate').addEventListener('click', migrateLegacy);
   $('#gp-client-id').addEventListener('change', e => {
     const v = e.target.value.trim();
     if (v && v !== gp.clientId()) { gp.setClientId(v); gp.preload(); }
@@ -919,32 +1277,82 @@ function bind() {
     toast('Google Fotos desconectado. Las fotos ya subidas siguen en tu álbum.', 3500);
     renderGooglePanel();
   });
-  $('#wipe').addEventListener('click', async () => {
-    if (!confirm('¿Seguro? Se borrarán TODOS los sitios, reseñas y fotos de este dispositivo.')) return;
-    await db.clear('places'); await db.clear('photos');
-    state.places = [];
-    toast('Datos borrados');
-    route();
-  });
+  $('#wipe').addEventListener('click', wipeDevice);
+}
+
+function submitSetup(form) {
+  try {
+    const cfg = parseConfig(form.config.value);
+    setConfig(cfg);
+    const cid = form.clientId.value.trim();
+    if (cid) gp.setClientId(cid);
+    location.replace(location.pathname);
+  } catch (e) {
+    toast(e.message, 5000);
+  }
+}
+
+// Enlace de invitación: #join=<configuración en base64>
+function handleJoinLink() {
+  const m = location.hash.match(/^#join=([A-Za-z0-9_-]+)/);
+  if (!m) return;
+  try {
+    const b64 = m[1].replace(/-/g, '+').replace(/_/g, '/');
+    const payload = JSON.parse(decodeURIComponent(escape(atob(b64 + '='.repeat((4 - b64.length % 4) % 4)))));
+    const cfg = parseConfig(JSON.stringify(payload.f));
+    setConfig(cfg);
+    if (payload.g) gp.setClientId(payload.g);
+    toast('App configurada. Entra con tu cuenta de Google.', 4000);
+  } catch {
+    toast('El enlace de invitación no es válido.', 4000);
+  }
+  history.replaceState(null, '', location.pathname + location.search + '#pendientes');
 }
 
 // Compartir desde otras apps (Android, app instalada): ?url=…&text=…
-function handleShareTarget() {
+function captureShareTarget() {
   const q = new URLSearchParams(location.search);
   if (!q.has('url') && !q.has('text') && !q.has('title')) return;
   const text = [q.get('title'), q.get('text')].filter(Boolean).join('\n');
   const url = q.get('url') || findUrl(text);
+  state.pendingShare = { url, text: text.replace(url, '').trim() };
   history.replaceState(null, '', location.pathname + (location.hash || '#pendientes'));
-  showAdd(url, text.replace(url, '').trim());
+}
+function flushShare() {
+  if (!state.pendingShare) return;
+  const { url, text } = state.pendingShare;
+  state.pendingShare = null;
+  showAdd('video', url, text);
 }
 
 async function init() {
   bind();
-  await loadPlaces();
-  route();
-  handleShareTarget();
-  gp.preload(); // así la ventana de Google puede abrirse justo al pulsar "Guardar reseña"
+  handleJoinLink();
+  captureShareTarget();
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+
+  const cfg = getConfig();
+  if (!cfg) { setPhase('setup'); return; }
+  setPhase('loading');
+  try {
+    await cloud.init(cfg);
+  } catch (e) {
+    console.error(e);
+    setPhase('setup', 'No se pudo conectar con Firebase: ' + e.message);
+    return;
+  }
+  cloud.onAuth(user => {
+    if (!user) {
+      if (unwatch) { unwatch(); unwatch = null; }
+      state.user = null;
+      state.places = [];
+      setPhase('login');
+      return;
+    }
+    state.user = { uid: user.uid, name: user.displayName || '', email: (user.email || '').toLowerCase() };
+    startWatch();
+  });
+  gp.preload(); // así la ventana de Google puede abrirse justo al pulsar "Guardar reseña"
 }
 
 init();
