@@ -148,8 +148,19 @@ function renderGate(info) {
       <div class="big">🔒</div>
       <h2>Sin acceso a la lista</h2>
       <p>La cuenta <strong>${esc(myEmail())}</strong> no está autorizada.</p>
-      <p class="muted">Pide al propietario que añada tu correo en <em>Ajustes → Lista compartida</em> y vuelve a entrar.</p>
-      <button class="btn" type="button" data-action="sign-out">Cerrar sesión</button>
+      <p class="muted">Si eres otra persona de la lista, pide al propietario que añada tu correo en <em>Ajustes → Lista compartida</em>.</p>
+      <div class="panel small" style="text-align:left">
+        <strong>Si eres el propietario</strong>, revisa en la consola de Firebase:
+        <ol>
+          <li>Firestore Database → <em>Reglas</em>: que <code>TU_CORREO@gmail.com</code> se haya cambiado por <strong>${esc(myEmail())}</strong> y que hayas pulsado <em>Publicar</em> (tarda hasta 1 minuto en aplicarse).</li>
+          <li>Que estés en el proyecto <strong>${esc(getConfig()?.projectId || '?')}</strong>, el mismo de la configuración pegada en la app.</li>
+        </ol>
+        <p class="muted">Error de Firebase: ${esc(info || 'permission-denied')}</p>
+      </div>
+      <div class="row" style="justify-content:center">
+        <button class="btn btn-primary" type="button" data-action="retry">Reintentar</button>
+        <button class="btn" type="button" data-action="sign-out">Cerrar sesión</button>
+      </div>
     </div>`;
     return;
   }
@@ -188,7 +199,7 @@ function startWatch() {
     }
   }, err => {
     console.error(err);
-    if (err.code === 'permission-denied') setPhase('denied');
+    if (err.code === 'permission-denied') setPhase('denied', `${err.code}: ${err.message}`);
     else toast('Error de conexión con la lista: ' + err.message, 5000);
   });
 }
@@ -1151,6 +1162,7 @@ function bind() {
           });
           break;
         case 'sign-out': await cloud.signOut(); break;
+        case 'retry': setPhase('loading'); startWatch(); break;
         case 'reset-config':
           e.preventDefault();
           if (confirm('¿Cambiar la configuración de Firebase de este dispositivo?')) { setConfig(null); location.replace(location.pathname); }

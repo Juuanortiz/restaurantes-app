@@ -10,9 +10,9 @@ service cloud.firestore {
       return request.auth != null && request.auth.token.email_verified == true;
     }
 
-    // ⬇️ Cambia esto por tu correo de Google (en minúsculas)
+    // ⬇️ Cambia esto por tu correo de Google (el mismo con el que entras en la app; da igual mayúsculas o minúsculas)
     function isOwner() {
-      return signedIn() && request.auth.token.email.lower() == 'TU_CORREO@gmail.com';
+      return signedIn() && request.auth.token.email.lower() == 'TU_CORREO@gmail.com'.lower();
     }
 
     // Miembros: el propietario y los correos que él añada desde la app (Ajustes → Lista compartida)
