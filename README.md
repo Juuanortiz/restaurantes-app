@@ -3,7 +3,7 @@
 App web para llevar **entre varias personas una lista compartida** de restaurantes, bares, cafeterías y eventos que veis en Reels, TikToks o Shorts. Se publica en GitHub Pages y no necesita servidor propio.
 
 - **Añadir desde un vídeo**: pegas el enlace y la app saca el nombre, el tipo de comida, el precio, la dirección y la ciudad.
-- **Añadir por nombre**: buscas «Casa Lucio Madrid» y eliges el sitio. Los datos salen de OpenStreetMap.
+- **Añadir por nombre**: buscas «Casa Lucio Madrid» y eliges el sitio. Los datos salen de OpenStreetMap o, si añadís una clave, de **Google Maps**.
 - **Pendientes / Probados**: son dos apartados separados. Al escribir la reseña, el sitio pasa a *Probados*.
 - **Ordenar por preferencia**: arrastráis los sitios (⠿) para hacer vuestro ranking. También se puede ordenar por precio, valoración, fecha o nombre.
 - **Reseña conjunta**: una por sitio, que podéis editar todos. Lleva estrellas, fecha, gasto, «¿volveríais?», lo mejor, texto y fotos, y guarda quién la editó por última vez.
@@ -13,7 +13,7 @@ App web para llevar **entre varias personas una lista compartida** de restaurant
 
 ## Coste
 
-**Todo es gratis.** Ninguno de estos servicios pide tarjeta:
+**Todo es gratis.** Los servicios básicos no piden tarjeta:
 
 | Servicio | Para qué | Límite gratuito |
 |---|---|---|
@@ -21,6 +21,7 @@ App web para llevar **entre varias personas una lista compartida** de restaurant
 | Firebase (plan Spark) | Lista compartida e inicio de sesión | 1 GiB de datos, 50.000 lecturas y 20.000 escrituras al día |
 | Google Fotos (Photos Library API) | Fotos originales | — (ocupan espacio de vuestra cuenta de Google) |
 | OpenStreetMap (Nominatim) | Buscar sitios y direcciones | 1 búsqueda por segundo |
+| Google Maps (Places API), opcional | Buscar sitios (encuentra más y trae web y precio) | 1.000 búsquedas al mes. **Pide tarjeta**; con el límite diario del paso 5 nunca se cobra |
 
 Lo único de pago es la **IA de Anthropic**, que es opcional y cuesta unos céntimos por vídeo (ver más abajo).
 
@@ -66,11 +67,27 @@ Sin Google Fotos, la lista guarda una versión reducida de cada foto (800 px), q
 - Si quitas una foto o borras un sitio, la foto sale del álbum, pero **sigue en tu biblioteca** de Google Fotos (la API no permite borrarla).
 - Sin conexión, las fotos quedan **pendientes** en el móvil y se suben con *Ajustes → Subir fotos pendientes*.
 
+### 5. Búsqueda con Google Maps (opcional)
+
+OpenStreetMap es gratis pero no tiene todos los bares y restaurantes. Google Maps tiene casi todos y además trae la web y el rango de precio.
+
+**¿Es de pago?** Google da **1.000 búsquedas gratis al mes** con los datos que pide la app (SKU *Places API Text Search Enterprise*). A partir de ahí cobra unos 35 $ por cada 1.000. Para activarla hay que **añadir una tarjeta** a una cuenta de facturación de Google Cloud, pero con el límite diario del paso 4 es imposible pasarse del cupo gratuito. Cada búsqueda por nombre, cada pulsación de **📍 Buscar** y cada vídeo analizado gasta 1 búsqueda (las repetidas en la misma sesión no cuentan).
+
+1. En <https://console.cloud.google.com/>, con el **mismo proyecto** de Firebase, ve a **Facturación** y vincula una cuenta de facturación (pide tarjeta; no se cobra nada mientras no se pase del cupo).
+2. **APIs y servicios → Biblioteca → Places API (New) → Habilitar**.
+3. **APIs y servicios → Credenciales → Crear credenciales → Clave de API**. Edítala:
+   - **Restricciones de aplicaciones → Sitios web**: añade `https://TU_USUARIO.github.io/*` y, para probar en local, `http://localhost:8000/*`.
+   - **Restricciones de API → Restringir clave → Places API (New)**.
+4. **APIs y servicios → Places API (New) → Cuotas**: baja *SearchTextRequest per day* a **30**. Así, como mucho, se hacen unas 900 búsquedas al mes, por debajo de las 1.000 gratis. (Opcional: en **Facturación → Presupuestos y alertas**, crea un presupuesto de 1 € con aviso por correo).
+5. En la app, ve a **Ajustes → Búsqueda con Google Maps**, pega la clave y pulsa **Guardar**. La clave se incluye en los enlaces de invitación que copies después.
+
+La clave es visible para quien use la app (va en el navegador), por eso son importantes las restricciones del paso 3 y el límite del paso 4. De Google solo se guarda en la lista lo que revisáis en el formulario y el ID del sitio en Google Maps (para que el botón 🗺️ Google Maps abra la ficha exacta). Si Google no encuentra el sitio o falla, la app usa OpenStreetMap.
+
 ## Cómo saca los datos de un vídeo
 
 1. Lee los datos públicos del vídeo (descripción, autor y miniatura). Funciona con TikTok y YouTube. **Instagram no deja leerlos**: copia la descripción del reel y pégala en el campo *Descripción*.
 2. Analiza la descripción (📍 Nombre, Ciudad; los €; palabras como *sushi*, *brunch*…).
-3. Busca el sitio en **OpenStreetMap** para completar la dirección, el barrio, la ciudad y la web. Si el sitio no está en OpenStreetMap, rellenas tú lo que falte. El botón **📍 Buscar** del formulario repite la búsqueda.
+3. Busca el sitio en **Google Maps** (si hay clave) o en **OpenStreetMap** para completar la dirección, el barrio, la ciudad y la web. Si no lo encuentra, rellenas tú lo que falte. El botón **📍 Buscar** del formulario repite la búsqueda.
 4. **Opcional y de pago:** con una clave de API de Anthropic (*Ajustes → Extracción con IA*), Claude busca el sitio en internet y suele acertar más. La clave se guarda solo en ese navegador.
 
 Siempre ves un formulario para revisar y corregir los datos antes de guardar.
@@ -81,7 +98,7 @@ Siempre ves un formulario para revisar y corregir los datos antes de guardar.
 |---|---|
 | Sitios, reseñas, orden y miniaturas | Firestore (vuestro proyecto de Firebase). Solo pueden leerlos las cuentas autorizadas por las reglas. |
 | Fotos originales | Google Fotos de quien las sube, en un álbum privado hasta que lo compartáis |
-| Configuración de Firebase, ID de cliente de Google y clave de Anthropic | En el navegador de cada dispositivo. **Nunca en el repositorio.** |
+| Configuración de Firebase, ID de cliente de Google, clave de Google Maps y clave de Anthropic | En el navegador de cada dispositivo. **Nunca en el repositorio.** |
 | Lista de miembros y correo del propietario | Firestore y consola de Firebase |
 
 El repositorio solo contiene el código de la app. Quien abra la web sin estar autorizado solo ve la pantalla de configuración o «Sin acceso».
@@ -103,6 +120,7 @@ css/styles.css        Estilos (modo claro/oscuro)
 js/app.js             Listas, filtros, orden, reseña conjunta, fotos, ajustes
 js/cloud.js           Firebase: inicio de sesión, lista compartida en tiempo real
 js/osm.js             Búsqueda de sitios y direcciones en OpenStreetMap
+js/gmaps.js           Búsqueda de sitios en Google Maps (Places API, opcional)
 js/extract.js         Lectura del vídeo, análisis de la descripción y extracción con Claude
 js/gphotos.js         Subida y lectura de fotos en Google Fotos
 js/db.js              Almacenamiento local (fotos pendientes de subir)

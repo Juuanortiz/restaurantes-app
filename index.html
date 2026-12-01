@@ -73,6 +73,16 @@
       </div>
 
       <div class="panel">
+        <h2>Búsqueda con Google Maps (opcional)</h2>
+        <p class="muted">Sin clave, los sitios se buscan en OpenStreetMap (gratis). Con una clave de Google Maps, la búsqueda por nombre y el botón 📍 Buscar usan Google, que encuentra muchos más sitios y trae web y precio. Google regala 1.000 búsquedas al mes; pon un límite diario en Google Cloud para no pagar nunca (ver README).</p>
+        <label class="field">Clave de API de Google Maps
+          <input type="password" id="gmaps-key" placeholder="AIza…" autocomplete="off" />
+          <span class="help">Viene incluida en el enlace de invitación. Se guarda solo en este navegador y se envía únicamente a places.googleapis.com.</span>
+        </label>
+        <button class="btn btn-primary" id="save-gmaps" type="button">Guardar</button>
+      </div>
+
+      <div class="panel">
         <h2>Extracción con IA (opcional, de pago)</h2>
         <p class="muted">Sin clave, la app lee la descripción del vídeo y busca la dirección en OpenStreetMap (gratis). Con una clave de Anthropic, Claude además busca el sitio en internet y es más preciso; cuesta unos céntimos por vídeo.</p>
         <label class="field">Clave de API de Anthropic

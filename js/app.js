@@ -5,7 +5,8 @@ import {
 } from './extract.js';
 import { gp } from './gphotos.js';
 import { cloud, getConfig, setConfig, parseConfig } from './cloud.js';
-import { searchPlaces, findPlace, ATTRIBUTION_HTML } from './osm.js';
+import { searchPlaces as osmSearch, findPlace as osmFind, ATTRIBUTION_HTML } from './osm.js';
+import { searchPlaces as gSearch, findPlace as gFind, GOOGLE_ATTRIBUTION_HTML } from './gmaps.js';
 
 // ---------- Utilidades ----------
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -32,7 +33,8 @@ function toast(msg, ms = 2600) {
 
 function mapsUrl(p) {
   const q = [p.name, p.address, p.area, p.city].filter(Boolean).join(', ');
-  return 'https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent(q);
+  return 'https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent(q)
+    + (p.gplace ? '&query_place_id=' + encodeURIComponent(p.gplace) : '');
 }
 
 function safeHref(u) {
@@ -416,7 +418,7 @@ function showAdd(mode = 'video', prefillUrl = '', prefillText = '') {
       <div id="name-status" class="status-line" hidden><span class="spinner"></span><span>Buscando…</span></div>
       <ul id="results" class="results"></ul>
       <div id="name-foot" class="sheet-actions" hidden></div>
-      <p class="attrib">${ATTRIBUTION_HTML}</p>`);
+      <p class="attrib" id="name-attrib">${getGmapsKey() ? GOOGLE_ATTRIBUTION_HTML : ATTRIBUTION_HTML}</p>`);
     setTimeout(() => $('#name-form [name=q]')?.focus(), 50);
     return;
   }
@@ -439,15 +441,27 @@ function showAdd(mode = 'video', prefillUrl = '', prefillText = '') {
   setTimeout(() => $('#add-form [name=url]')?.focus(), 50);
 }
 
-async function searchByName(form) {
+// Proveedor de búsqueda de sitios: Google Maps si hay clave; si no (o si no encuentra nada), OpenStreetMap.
+function getGmapsKey() { return store.get('ms.gmapsKey', ''); }
+const attribFor = p => p.gplace ? GOOGLE_ATTRIBUTION_HTML : (p.osm ? ATTRIBUTION_HTML : '');
+const sourceName = p => p.source === 'google' ? 'Google Maps' : 'OpenStreetMap';
+
+async function findAnyPlace(name, city) {
+  const key = getGmapsKey();
+  return (key && await gFind(name, city, key)) || osmFind(name, city);
+}
+
+async function searchByName(form, source) {
   const q = form.q.value.trim();
+  const useGoogle = source ? source === 'google' : Boolean(getGmapsKey());
   const status = $('#name-status');
   const list = $('#results');
   const foot = $('#name-foot');
   status.hidden = false;
   list.innerHTML = '';
   try {
-    lastResults = await searchPlaces(q);
+    $('#name-attrib').innerHTML = useGoogle ? GOOGLE_ATTRIBUTION_HTML : ATTRIBUTION_HTML;
+    lastResults = useGoogle ? await gSearch(q, getGmapsKey()) : await osmSearch(q);
     list.innerHTML = lastResults.length
       ? lastResults.map((r, i) => `<li><button type="button" class="result" data-result="${i}">
           <span class="r-name">${KIND_EMOJI[r.kind] || '📍'} ${esc(r.name)}</span>
@@ -462,6 +476,7 @@ async function searchByName(form) {
   }
   foot.hidden = false;
   foot.innerHTML = `
+    ${getGmapsKey() ? `<button class="btn btn-sm" type="button" data-action="search-${useGoogle ? 'osm' : 'google'}">Buscar en ${useGoogle ? 'OpenStreetMap' : 'Google Maps (en la app)'}</button>` : ''}
     <a class="btn btn-sm" href="https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(q)}" target="_blank" rel="noopener">¿No aparece? Buscar en Google Maps</a>
     <button class="btn btn-ghost btn-sm" type="button" data-action="manual-name">Rellenar a mano</button>`;
 }
@@ -476,15 +491,15 @@ function setStatus(msg) {
 function getApiKey() { return store.get('ms.apiKey', ''); }
 function getModel() { return store.get('ms.model', 'claude-opus-5-5'); }
 
-/** Completa con OpenStreetMap los datos que falten. Devuelve true si encontró el sitio. */
-async function completeWithOsm(data) {
-  if (!data.name || data.address) return false;
-  const o = await findPlace(data.name, data.city);
-  if (!o) return false;
-  for (const k of ['address', 'area', 'city', 'website', 'social', 'cuisine']) if (!data[k] && o[k]) data[k] = o[k];
+/** Completa con Google Maps u OpenStreetMap los datos que falten. Devuelve el nombre de la fuente o ''. */
+async function completeWithPlaces(data) {
+  if (!data.name || data.address) return '';
+  const o = await findAnyPlace(data.name, data.city);
+  if (!o) return '';
+  for (const k of ['address', 'area', 'city', 'website', 'social', 'cuisine', 'price']) if (!data[k] && o[k]) data[k] = o[k];
   if ((!data.kind || data.kind === 'Restaurante') && o.kind) data.kind = o.kind;
-  Object.assign(data, { lat: o.lat, lon: o.lon, osm: o.osm });
-  return true;
+  Object.assign(data, { lat: o.lat ?? null, lon: o.lon ?? null, osm: o.osm || '', gplace: o.gplace || '' });
+  return sourceName(o);
 }
 
 async function analyze(form) {
@@ -518,8 +533,9 @@ async function analyze(form) {
     }
 
     if (data.name && !data.address) {
-      setStatus('Buscando la dirección en OpenStreetMap…');
-      if (await completeWithOsm(data)) notes.push('Dirección encontrada en OpenStreetMap.');
+      setStatus(`Buscando la dirección en ${getGmapsKey() ? 'Google Maps' : 'OpenStreetMap'}…`);
+      const src = await completeWithPlaces(data);
+      if (src) notes.push(`Dirección encontrada en ${src}.`);
     }
     if (dup) notes.unshift(`Ojo: ya tenéis guardado este vídeo como «${dup.name}».`);
 
@@ -549,7 +565,7 @@ function showForm(place, prefill = {}, note = '') {
     ${note ? `<p class="note">${esc(note)}</p>` : ''}
     <form id="place-form" data-id="${isNew ? '' : esc(p.id)}">
       ${p.thumbnail ? `<img class="detail-hero" src="${esc(p.thumbnail)}" alt="" referrerpolicy="no-referrer" onerror="this.remove()">` : ''}
-      <input type="hidden" name="lat" value="${esc(p.lat ?? '')}"><input type="hidden" name="lon" value="${esc(p.lon ?? '')}"><input type="hidden" name="osm" value="${esc(p.osm ?? '')}">
+      <input type="hidden" name="lat" value="${esc(p.lat ?? '')}"><input type="hidden" name="lon" value="${esc(p.lon ?? '')}"><input type="hidden" name="osm" value="${esc(p.osm ?? '')}"><input type="hidden" name="gplace" value="${esc(p.gplace ?? '')}">
       <label class="field">Nombre *<input name="name" required value="${esc(p.name)}" autocomplete="off"></label>
       <div class="grid-2">
         <label class="field">Tipo de sitio
@@ -563,7 +579,7 @@ function showForm(place, prefill = {}, note = '') {
       <div class="field">Precio por persona <span class="help">€ &lt;15 · €€ 15-30 · €€€ 30-60 · €€€€ &gt;60</span>${priceSeg('price', p.price)}</div>
       <div class="field-row">
         <label class="field">Dirección<input name="address" value="${esc(p.address)}" autocomplete="off"></label>
-        <button class="btn btn-sm" type="button" data-action="osm-fill" style="margin-bottom:12px" title="Buscar la dirección en OpenStreetMap a partir del nombre y la ciudad">📍 Buscar</button>
+        <button class="btn btn-sm" type="button" data-action="osm-fill" style="margin-bottom:12px" title="Buscar la dirección a partir del nombre y la ciudad">📍 Buscar</button>
       </div>
       <div class="grid-2">
         <label class="field">Barrio / zona<input name="area" value="${esc(p.area)}" autocomplete="off"></label>
@@ -585,7 +601,7 @@ function showForm(place, prefill = {}, note = '') {
         <button class="btn btn-primary" type="submit">Guardar</button>
         <button class="btn btn-ghost" type="button" data-close>Cancelar</button>
       </div>
-      ${p.osm || p.lat ? `<p class="attrib">${ATTRIBUTION_HTML}</p>` : ''}
+      <p class="attrib">${attribFor(p)}</p>
     </form>`);
   sheet()._prefill = isNew ? prefill : null;
 }
@@ -595,17 +611,19 @@ async function osmFill(btn) {
   const name = form.name.value.trim();
   if (!name) { toast('Escribe primero el nombre del sitio'); return; }
   btn.disabled = true;
-  const o = await findPlace(name, form.city.value.trim());
+  const o = await findAnyPlace(name, form.city.value.trim());
   btn.disabled = false;
-  if (!o) { toast('No se ha encontrado en OpenStreetMap. Prueba a escribir la ciudad.', 3500); return; }
+  if (!o) { toast('No se ha encontrado el sitio. Prueba a escribir la ciudad.', 3500); return; }
   form.address.value = o.address || form.address.value;
   form.area.value = o.area || form.area.value;
   form.city.value = o.city || form.city.value;
   if (!form.website.value && o.website) form.website.value = o.website;
   if (!form.cuisine.value && o.cuisine) form.cuisine.value = o.cuisine;
-  form.lat.value = o.lat ?? ''; form.lon.value = o.lon ?? ''; form.osm.value = o.osm || '';
-  if (!form.querySelector('.attrib')) form.insertAdjacentHTML('beforeend', `<p class="attrib">${ATTRIBUTION_HTML}</p>`);
-  toast('Dirección de OpenStreetMap: ' + (o.label || '').split(',').slice(0, 4).join(','), 4000);
+  const price = form.querySelector('[name=price]:checked');
+  if (o.price && (!price || price.value === '0')) form.querySelector(`[name=price][value="${o.price}"]`).checked = true;
+  form.lat.value = o.lat ?? ''; form.lon.value = o.lon ?? ''; form.osm.value = o.osm || ''; form.gplace.value = o.gplace || '';
+  form.querySelector('.attrib').innerHTML = attribFor(o);
+  toast(`Dirección de ${sourceName(o)}: ` + (o.label || '').split(',').slice(0, 4).join(','), 4000);
 }
 
 function submitPlace(form) {
@@ -638,6 +656,7 @@ function submitPlace(form) {
     lat: Number(fd.get('lat')) || null,
     lon: Number(fd.get('lon')) || null,
     osm: fd.get('osm') || '',
+    gplace: fd.get('gplace') || '',
   });
   p.platform = p.url ? detectPlatform(p.url) : '';
   savePlace(p);
@@ -966,13 +985,14 @@ function renderSettings() {
   $('#account-line').textContent = state.user ? `Conectado como ${state.user.name ? state.user.name + ' · ' : ''}${state.user.email}` : '';
   $('#api-key').value = getApiKey();
   $('#api-model').value = getModel();
+  $('#gmaps-key').value = getGmapsKey();
   renderMembers();
   renderGooglePanel();
   renderLegacy();
 }
 
 function inviteLink() {
-  const payload = { f: getConfig(), g: gp.clientId() || undefined };
+  const payload = { f: getConfig(), g: gp.clientId() || undefined, m: getGmapsKey() || undefined };
   const b64 = btoa(unescape(encodeURIComponent(JSON.stringify(payload)))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
   return location.origin + location.pathname + '#join=' + b64;
 }
@@ -1176,6 +1196,11 @@ function bind() {
         }
         case 'manual-name': showForm(null, { name: $('#name-form [name=q]')?.value.trim() || '' }); break;
         case 'osm-fill': osmFill(a); break;
+        case 'search-google': case 'search-osm': {
+          const f = $('#name-form');
+          if (f?.q.value.trim()) searchByName(f, a.dataset.action.slice(7));
+          break;
+        }
         case 'clear-filters': state.filters[state.tab] = emptyFilters(); state.search[state.tab] = ''; renderList(); break;
         case 'edit': showForm(state.places.find(p => p.id === id)); break;
         case 'review': showReview(id); break;
@@ -1213,7 +1238,7 @@ function bind() {
     const res = e.target.closest('[data-result]');
     if (res) {
       const r = lastResults[Number(res.dataset.result)];
-      if (r) showForm(null, { ...r }, 'Datos de OpenStreetMap: revísalos y completa el tipo de comida o el precio si faltan.');
+      if (r) showForm(null, { ...r }, `Datos de ${sourceName(r)}: revísalos y completa el tipo de comida o el precio si faltan.`);
       return;
     }
     const rmMember = e.target.closest('[data-rm-member]');
@@ -1270,6 +1295,11 @@ function bind() {
 
   [$('#sheet'), $('#lightbox')].forEach(d => d.addEventListener('click', e => { if (e.target === d) d.close(); }));
 
+  $('#save-gmaps').addEventListener('click', () => {
+    const v = $('#gmaps-key').value.trim();
+    store.set('ms.gmapsKey', v);
+    toast(v ? 'Clave de Google Maps guardada' : 'Búsqueda con Google Maps desactivada');
+  });
   $('#save-settings').addEventListener('click', () => {
     store.set('ms.apiKey', $('#api-key').value.trim());
     store.set('ms.model', $('#api-model').value);
@@ -1314,6 +1344,7 @@ function handleJoinLink() {
     const cfg = parseConfig(JSON.stringify(payload.f));
     setConfig(cfg);
     if (payload.g) gp.setClientId(payload.g);
+    if (payload.m) store.set('ms.gmapsKey', payload.m);
     toast('App configurada. Entra con tu cuenta de Google.', 4000);
   } catch {
     toast('El enlace de invitación no es válido.', 4000);
