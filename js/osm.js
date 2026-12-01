@@ -9,6 +9,22 @@
 const BASE = 'https://nominatim.openstreetmap.org/search';
 export const ATTRIBUTION_HTML = 'Datos de lugares © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">colaboradores de OpenStreetMap</a>';
 
+// Solo se buscan sitios en Madrid: la búsqueda se limita al rectángulo de la Comunidad de Madrid
+// (viewbox + bounded) y luego se descartan los resultados de provincias vecinas que caen dentro del rectángulo.
+const MADRID_VIEWBOX = '-4.5790,41.1658,-3.0529,39.8847'; // oeste,norte,este,sur
+const MADRID_ISO = 'ES-MD';
+
+function inMadrid(r) {
+  const a = r.address || {};
+  if (a['ISO3166-2-lvl4']) return a['ISO3166-2-lvl4'] === MADRID_ISO;
+  return !a.state || /madrid/i.test(a.state);
+}
+
+/** Quita un "Madrid" final ("Casa Lucio, Madrid"): ya se busca solo en Madrid y sobra en la consulta. */
+function stripMadrid(q) {
+  return q.replace(/[,\s]+(comunidad de )?madrid[\s,.]*$/i, '').trim();
+}
+
 const cache = new Map();
 let lastCall = 0;
 let queue = Promise.resolve();
@@ -73,14 +89,15 @@ export function toPlace(r) {
   };
 }
 
-/** Busca sitios por texto libre ("nombre ciudad"). Devuelve una lista de sitios. */
+/** Busca sitios en Madrid por texto libre ("nombre", "nombre barrio", "calle"…). Devuelve una lista de sitios. */
 export async function searchPlaces(query, { limit = 8 } = {}) {
-  const q = query.trim();
+  const q = stripMadrid(query.trim()) || query.trim();
   if (!q) return [];
   const key = q.toLowerCase() + '|' + limit;
   if (cache.has(key)) return cache.get(key);
   const params = new URLSearchParams({
     q, format: 'jsonv2', addressdetails: '1', extratags: '1', limit: String(limit), 'accept-language': 'es',
+    countrycodes: 'es', viewbox: MADRID_VIEWBOX, bounded: '1',
   });
   const results = await throttled(async () => {
     const r = await fetch(`${BASE}?${params}`);
@@ -88,7 +105,7 @@ export async function searchPlaces(query, { limit = 8 } = {}) {
     return r.json();
   });
   // Primero los establecimientos (restaurantes, bares…) y luego el resto (calles, ciudades…)
-  const places = results.map(toPlace).sort((a, b) => (KIND_MAP[b.osmType] ? 1 : 0) - (KIND_MAP[a.osmType] ? 1 : 0));
+  const places = results.filter(inMadrid).map(toPlace).sort((a, b) => (KIND_MAP[b.osmType] ? 1 : 0) - (KIND_MAP[a.osmType] ? 1 : 0));
   cache.set(key, places);
   return places;
 }

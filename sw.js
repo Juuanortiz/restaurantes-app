@@ -1,6 +1,6 @@
 // Service worker: permite instalar la app y abrirla sin conexión.
 // Estrategia "network first" para los archivos propios: siempre se usa la última versión publicada si hay red.
-const CACHE = 'mis-sitios-v4';
+const CACHE = 'mis-sitios-v5';
 const SHELL = ['./', 'index.html', 'css/styles.css', 'js/app.js', 'js/db.js', 'js/extract.js', 'js/gphotos.js', 'js/cloud.js', 'js/osm.js', 'manifest.webmanifest', 'icons/icon.svg'];
 
 self.addEventListener('install', e => {

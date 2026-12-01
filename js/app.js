@@ -538,7 +538,7 @@ function showAdd(mode = 'video', prefillUrl = '', prefillText = '') {
       <form id="name-form">
         <label class="field">Nombre del sitio y ciudad
           <div class="search-row">
-            <input name="q" required placeholder="Casa Lucio Madrid" autocomplete="off" value="${esc(prefillText)}">
+            <input name="q" required placeholder="Casa Lucio" autocomplete="off" value="${esc(prefillText)}">
             <button class="btn btn-primary" type="submit">Buscar</button>
           </div>
         </label>
