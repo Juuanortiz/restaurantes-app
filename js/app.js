@@ -76,6 +76,8 @@ const state = {
   filtersOpen: false,
   dragging: false,
   pendingShare: null,
+  mapFilter: store.get('ms.mapFilter', 'todos'), // todos | pendientes | probados
+  locating: false,
 };
 
 const me = () => ({ name: state.user?.name || '', email: state.user?.email || '' });
@@ -119,6 +121,7 @@ function setPhase(phase, info = '') {
   if (!app) {
     $('#view-list').hidden = true;
     $('#view-settings').hidden = true;
+    $('#view-map').hidden = true;
     renderGate(info);
   } else {
     route();
@@ -206,7 +209,9 @@ function startWatch() {
 
 function refreshView() {
   if (state.phase !== 'app') return;
-  if (state.tab === 'ajustes') renderCounts(); else renderList();
+  if (state.tab === 'ajustes') renderCounts();
+  else if (state.tab === 'mapa') renderMap();
+  else renderList();
 }
 
 async function loadMembers() {
@@ -218,11 +223,13 @@ async function loadMembers() {
 function route() {
   if (state.phase !== 'app') return;
   const h = (location.hash || '#pendientes').slice(1);
-  state.tab = ['pendientes', 'probados', 'ajustes'].includes(h) ? h : 'pendientes';
+  state.tab = ['pendientes', 'probados', 'mapa', 'ajustes'].includes(h) ? h : 'pendientes';
   $$('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === state.tab));
-  $('#view-list').hidden = state.tab === 'ajustes';
+  $('#view-list').hidden = state.tab === 'ajustes' || state.tab === 'mapa';
   $('#view-settings').hidden = state.tab !== 'ajustes';
+  $('#view-map').hidden = state.tab !== 'mapa';
   if (state.tab === 'ajustes') renderSettings();
+  else if (state.tab === 'mapa') renderMap();
   else renderList();
 }
 
@@ -382,6 +389,129 @@ function renderFilters() {
   if (!items.length) html = '<p class="muted small">Añade sitios para poder filtrarlos.</p>';
   html += `<div class="filters-foot"><button type="button" class="btn btn-ghost btn-sm" data-action="clear-filters">Quitar filtros</button></div>`;
   box.innerHTML = html;
+}
+
+// ---------- Mapa ----------
+const MADRID = [40.4168, -3.7038];
+const hasCoords = (p) => Number.isFinite(p.lat) && Number.isFinite(p.lon) && !(p.lat === 0 && p.lon === 0);
+const norm = (s) => String(s || '').normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().trim();
+const geoFailed = new Set(); // sitios no encontrados en esta sesión (no se reintentan)
+let map = null;
+let markerLayer = null;
+
+function mapPlaces() {
+  const f = state.mapFilter;
+  return state.places.filter(p => f === 'todos' || p.status === f);
+}
+
+function markerIcon(p) {
+  const img = p.cover || p.thumbnail;
+  const fallback = KIND_EMOJI[p.kind] || '📍';
+  const inner = img
+    ? `<img src="${esc(img)}" alt="" referrerpolicy="no-referrer" onerror="this.outerHTML='<span>${fallback}</span>'">`
+    : `<span>${fallback}</span>`;
+  const badge = p.status === 'probados' && p.review?.rating ? `<b class="pin-rating">${p.review.rating}★</b>` : '';
+  return window.L.divIcon({
+    className: `pin pin-${p.status === 'probados' ? 'ok' : 'pend'}`,
+    html: `<div class="pin-bubble">${inner}</div>${badge}`,
+    iconSize: [48, 58], iconAnchor: [24, 58], popupAnchor: [0, -54],
+  });
+}
+
+function popupHtml(p) {
+  const img = p.thumbnail || p.cover;
+  const meta = [p.kind, p.cuisine, euros(p.price), p.area].filter(Boolean);
+  return `<div class="map-pop">
+    ${img ? `<img src="${esc(img)}" alt="" referrerpolicy="no-referrer" onerror="this.remove()">` : ''}
+    <strong>${esc(p.name || 'Sin nombre')}</strong>
+    ${p.review?.rating ? `<span class="stars">${starsTxt(p.review.rating)}</span>` : `<span class="muted small">Pendiente</span>`}
+    ${meta.length ? `<span class="muted small">${esc(meta.join(' · '))}</span>` : ''}
+    <button class="btn btn-sm btn-primary" type="button" data-action="detail" data-id="${esc(p.id)}">Ver ficha</button>
+  </div>`;
+}
+
+function renderMap() {
+  renderCounts();
+  $$('#map-filter [data-map-filter]').forEach(b => b.classList.toggle('on', b.dataset.mapFilter === state.mapFilter));
+  const L = window.L;
+  if (!L) { $('#map-hint').textContent = 'No se ha podido cargar el mapa. Comprueba la conexión y recarga la página.'; return; }
+  if (!map) {
+    map = L.map('map').setView(MADRID, 13);
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: 19,
+      attribution: '© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a>',
+    }).addTo(map);
+    markerLayer = L.layerGroup().addTo(map);
+    // Leaflet no deja que los clics del popup lleguen al documento: el botón necesita su propio manejador
+    map.on('popupopen', e => {
+      const b = e.popup.getElement()?.querySelector('[data-action="detail"]');
+      if (b) b.onclick = () => showDetail(b.dataset.id);
+    });
+  }
+  requestAnimationFrame(() => map.invalidateSize()); // el contenedor estaba oculto
+
+  const items = mapPlaces();
+  const located = items.filter(hasCoords);
+  markerLayer.clearLayers();
+  // Los probados se pintan encima de los pendientes
+  located.sort((a, b) => (a.status === 'probados') - (b.status === 'probados')).forEach(p => {
+    L.marker([p.lat, p.lon], { icon: markerIcon(p), title: p.name || '', riseOnHover: true })
+      .bindPopup(popupHtml(p), { minWidth: 180, maxWidth: 240 })
+      .addTo(markerLayer);
+  });
+
+  const missing = items.filter(p => !hasCoords(p) && p.name && !geoFailed.has(p.id));
+  const btn = $('#map-locate');
+  if (!state.locating) {
+    btn.hidden = !missing.length;
+    btn.disabled = false;
+    btn.textContent = `📍 Ubicar ${missing.length} ${missing.length === 1 ? 'sitio' : 'sitios'} sin ubicación`;
+  }
+  const notFound = items.filter(p => !hasCoords(p) && geoFailed.has(p.id)).length;
+  $('#map-hint').textContent = !items.length
+    ? 'Aún no hay sitios en esta lista.'
+    : `${located.length} de ${items.length} sitios en el mapa.` + (notFound ? ` ${notFound} no se han encontrado: ponles la dirección con «Editar datos → 📍 Buscar».` : '');
+}
+
+/** Busca en OpenStreetMap las coordenadas de los sitios que no las tienen (1 por segundo). */
+async function locateMissing() {
+  if (state.locating) return;
+  const todo = mapPlaces().filter(p => !hasCoords(p) && p.name && !geoFailed.has(p.id));
+  if (!todo.length) return;
+  const btn = $('#map-locate');
+  state.locating = true;
+  btn.disabled = true;
+  let ok = 0;
+  try {
+    for (let i = 0; i < todo.length; i++) {
+      btn.textContent = `Buscando ${i + 1} de ${todo.length}…`;
+      const p0 = todo[i];
+      const city = p0.city || 'Madrid';
+      let hit = null;
+      try {
+        const res = await searchPlaces(`${p0.name} ${city}`, { limit: 5 });
+        const n = norm(p0.name);
+        hit = res.find(r => r.lat && norm(r.name).includes(n))
+          || res.find(r => r.lat && norm(r.name).length > 3 && n.includes(norm(r.name)));
+        if (!hit && p0.address) hit = (await searchPlaces(`${p0.address}, ${city}`, { limit: 1 })).find(r => r.lat) || null;
+      } catch (e) {
+        console.error(e);
+      }
+      const cur = state.places.find(x => x.id === p0.id);
+      if (hit && cur && !hasCoords(cur)) {
+        savePlace({ ...cur, lat: hit.lat, lon: hit.lon, osm: cur.osm || hit.osm || '', address: cur.address || hit.address || '', area: cur.area || hit.area || '' });
+        ok++;
+      } else if (!hit) {
+        geoFailed.add(p0.id);
+      }
+      if (state.tab === 'mapa') renderMap();
+    }
+  } finally {
+    state.locating = false;
+    if (state.tab === 'mapa') renderMap();
+  }
+  const fail = todo.length - ok;
+  toast(`${ok} ${ok === 1 ? 'sitio ubicado' : 'sitios ubicados'} en el mapa.` + (fail ? ` ${fail} sin encontrar.` : ''), 3500);
 }
 
 // ---------- Hoja modal ----------
@@ -1133,6 +1263,14 @@ function bind() {
     renderList();
   });
   $('#btn-filters').addEventListener('click', () => { state.filtersOpen = !state.filtersOpen; renderList(); });
+  $('#map-filter').addEventListener('click', e => {
+    const b = e.target.closest('[data-map-filter]');
+    if (!b) return;
+    state.mapFilter = b.dataset.mapFilter;
+    store.set('ms.mapFilter', state.mapFilter);
+    renderMap();
+  });
+  $('#map-locate').addEventListener('click', locateMissing);
 
   $('#filters').addEventListener('click', e => {
     const chip = e.target.closest('.chip');

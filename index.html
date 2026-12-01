@@ -9,8 +9,10 @@
   <link rel="manifest" href="manifest.webmanifest" />
   <link rel="icon" href="icons/icon.svg" type="image/svg+xml" />
   <link rel="apple-touch-icon" href="icons/icon-192.png" />
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css" integrity="sha384-c6Rcwz4e4CITMbu/NBmnNS8yN2sC3cUElMEMfP3vqqKFp7GOYaaBBCqmaWBjmkjb" crossorigin="anonymous" referrerpolicy="no-referrer" />
   <link rel="stylesheet" href="css/styles.css" />
   <script src="https://cdnjs.cloudflare.com/ajax/libs/Sortable/1.15.2/Sortable.min.js" integrity="sha384-BSxuMLxX+FCbTdYec3TbXlnMGEEM2QXTFdtDaveen71o+jswm2J36+xFqp8k4VHM" crossorigin="anonymous" referrerpolicy="no-referrer" defer></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js" integrity="sha384-NElt3Op+9NBMCYaef5HxeJmU4Xeard/Lku8ek6hoPTvYkQPh3zLIrJP7KiRocsxO" crossorigin="anonymous" referrerpolicy="no-referrer" defer></script>
   <script type="module" src="js/app.js"></script>
 </head>
 <body>
@@ -22,6 +24,7 @@
   <nav class="tabs" role="tablist" id="tabs" hidden>
     <a href="#pendientes" class="tab" data-tab="pendientes" role="tab">Pendientes <span class="count" id="count-pendientes">0</span></a>
     <a href="#probados" class="tab" data-tab="probados" role="tab">Probados <span class="count" id="count-probados">0</span></a>
+    <a href="#mapa" class="tab" data-tab="mapa" role="tab">🗺️ Mapa</a>
     <a href="#ajustes" class="tab" data-tab="ajustes" role="tab" aria-label="Ajustes">⚙️</a>
   </nav>
 
@@ -40,6 +43,20 @@
       <p class="hint" id="drag-hint" hidden>Arrastra ⠿ para ordenar según vuestra preferencia.</p>
       <ul id="list" class="cards"></ul>
       <div id="empty" class="empty" hidden></div>
+    </section>
+
+    <!-- Mapa -->
+    <section id="view-map" hidden>
+      <div class="map-toolbar">
+        <div class="chips" id="map-filter">
+          <button type="button" class="chip" data-map-filter="todos">Todos</button>
+          <button type="button" class="chip" data-map-filter="pendientes"><span class="dot dot-pend"></span> Pendientes</button>
+          <button type="button" class="chip" data-map-filter="probados"><span class="dot dot-ok"></span> Probados</button>
+        </div>
+        <button class="btn btn-sm" id="map-locate" type="button" hidden></button>
+      </div>
+      <div id="map" class="map"></div>
+      <p class="hint" id="map-hint"></p>
     </section>
 
     <!-- Ajustes -->
