@@ -255,6 +255,15 @@ dialog { color: var(--text); }
 .result:hover { border-color: var(--accent); }
 .result .r-name { font-weight: 700; }
 .result .r-meta, .result .r-addr { color: var(--muted); font-size: .85rem; }
+/* Importar lista de Google Maps */
+.gm-row { grid-template-columns: auto 1fr; align-items: start; gap: 10px; }
+.gm-row input[type=checkbox] { width: auto; margin: 4px 0 0; accent-color: var(--accent); }
+.gm-body { display: grid; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
+.gm-dup { opacity: .7; }
+.howto { background: var(--surface-2); border-radius: 10px; padding: 8px 12px; margin-bottom: 12px; font-size: .9rem; }
+.howto summary { cursor: pointer; font-weight: 600; }
+.howto ol { margin: 8px 0 2px; padding-left: 1.2em; display: grid; gap: 6px; }
+@media (max-width: 480px) { .mode-tabs button { font-size: .82rem; padding: 8px 4px; } }
 .attrib { color: var(--muted); font-size: .75rem; margin-top: 8px; }
 .attrib a { color: inherit; }
 

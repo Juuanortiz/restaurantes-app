@@ -4,6 +4,7 @@ App web para llevar **entre varias personas una lista compartida** de restaurant
 
 - **Añadir desde un vídeo**: pegas el enlace y la app saca el nombre, el tipo de comida, el precio, la dirección y la ciudad.
 - **Añadir por nombre**: buscas «Casa Lucio Madrid» y eliges el sitio. Los datos salen de OpenStreetMap.
+- **Importar una lista de Google Maps**: subes la lista exportada de Google (o pegas los nombres) y la app busca cada sitio en OpenStreetMap. No usa ninguna API de Google.
 - **Pendientes / Probados**: son dos apartados separados. Al escribir la reseña, el sitio pasa a *Probados*.
 - **Ordenar por preferencia**: arrastráis los sitios (⠿) para hacer vuestro ranking. También se puede ordenar por precio, valoración, fecha o nombre.
 - **Reseña conjunta**: una por sitio, que podéis editar todos. Lleva estrellas, fecha, gasto, «¿volveríais?», lo mejor, texto y fotos, y guarda quién la editó por última vez.
@@ -75,6 +76,21 @@ Sin Google Fotos, la lista guarda una versión reducida de cada foto (800 px), q
 
 Siempre ves un formulario para revisar y corregir los datos antes de guardar.
 
+## Importar una lista de Google Maps
+
+En **+ Añadir → 📋 Lista de Google Maps**. No se usa ninguna API de Google: la app lee el archivo que exporta Google y completa los datos con OpenStreetMap.
+
+| Qué quieres importar | Cómo sacarlo |
+|---|---|
+| Listas guardadas (Favoritos, Quiero ir, las tuyas) | [Google Takeout](https://takeout.google.com/) → marca solo **Guardado**. Cada lista llega como un `.csv`. |
+| Sitios destacados (⭐) | Takeout → **Maps (tus sitios)** → el `.json` de sitios guardados (trae coordenadas). |
+| Un mapa de My Maps | Menú ⋮ → **Exportar a KML/KMZ** → marca «Exportar como KML». |
+| Cualquier otra cosa | Pega los sitios, uno por línea: nombres, «Nombre · Dirección» o enlaces largos de Google Maps. |
+
+Para cada sitio, la app busca el nombre en OpenStreetMap (1 por segundo). Si el enlace de Google trae coordenadas, solo acepta resultados a menos de 400 m, para no confundir locales de una misma cadena; si no lo encuentra por nombre, usa el punto de Google para la ubicación y la dirección. Antes de guardar ves la lista con lo encontrado, y los sitios que ya tenéis vienen desmarcados. Todo entra en *Pendientes*, con la nota de Google en *Notas* y el botón 🗺️ Google Maps apuntando al enlace original.
+
+Los enlaces cortos (`maps.app.goo.gl`) no se pueden leer sin la API de Google: si los pegas, pon el nombre del sitio delante.
+
 ## Privacidad: qué se guarda y dónde
 
 | Dato | Dónde |
@@ -103,6 +119,7 @@ css/styles.css        Estilos (modo claro/oscuro)
 js/app.js             Listas, filtros, orden, reseña conjunta, fotos, ajustes
 js/cloud.js           Firebase: inicio de sesión, lista compartida en tiempo real
 js/osm.js             Búsqueda de sitios y direcciones en OpenStreetMap
+js/gmaps.js           Lectura de listas de Google Maps (Takeout CSV/JSON, KML, texto) sin API
 js/extract.js         Lectura del vídeo, análisis de la descripción y extracción con Claude
 js/gphotos.js         Subida y lectura de fotos en Google Fotos
 js/db.js              Almacenamiento local (fotos pendientes de subir)

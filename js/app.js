@@ -5,7 +5,8 @@ import {
 } from './extract.js';
 import { gp } from './gphotos.js';
 import { cloud, getConfig, setConfig, parseConfig } from './cloud.js';
-import { searchPlaces, findPlace, ATTRIBUTION_HTML } from './osm.js';
+import { searchPlaces, findPlace, matchPlace, sameName, distanceM, ATTRIBUTION_HTML } from './osm.js';
+import { parseGoogleList } from './gmaps.js';
 
 // ---------- Utilidades ----------
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -31,6 +32,7 @@ function toast(msg, ms = 2600) {
 }
 
 function mapsUrl(p) {
+  if (p.gmaps && /^https:\/\//i.test(p.gmaps)) return p.gmaps; // enlace original de la lista de Google Maps importada
   const q = [p.name, p.address, p.area, p.city].filter(Boolean).join(', ');
   return 'https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent(q);
 }
@@ -528,9 +530,13 @@ let lastResults = [];
 
 function showAdd(mode = 'video', prefillUrl = '', prefillText = '') {
   const tabs = `<div class="mode-tabs" role="tablist">
-    <button type="button" class="${mode === 'video' ? 'on' : ''}" data-mode="video">🎬 Desde un vídeo</button>
+    <button type="button" class="${mode === 'video' ? 'on' : ''}" data-mode="video">🎬 Vídeo</button>
     <button type="button" class="${mode === 'name' ? 'on' : ''}" data-mode="name">🔎 Por nombre</button>
+    <button type="button" class="${mode === 'gmaps' ? 'on' : ''}" data-mode="gmaps">📋 Lista de Google Maps</button>
   </div>`;
+  gImport = null; // al cambiar de pestaña o volver a empezar se detiene una importación en curso
+
+  if (mode === 'gmaps') { showGmapsImport(tabs); return; }
 
   if (mode === 'name') {
     openSheet(`
@@ -662,6 +668,218 @@ async function analyze(form) {
     btn.disabled = false;
     toast('Algo ha fallado: ' + (e.message || e));
   }
+}
+
+// ---------- Importar una lista de Google Maps ----------
+// Sin APIs de Google: se lee el archivo de Google Takeout / My Maps o el texto pegado (js/gmaps.js)
+// y cada sitio se busca en OpenStreetMap (1 búsqueda por segundo, como pide Nominatim).
+let gImport = null; // { items, running, stopped }
+
+function showGmapsImport(tabs) {
+  openSheet(`
+    <h2>Añadir sitio</h2>${tabs}
+    <form id="gmaps-form">
+      <details class="howto">
+        <summary>¿Cómo saco mi lista de Google Maps?</summary>
+        <ol>
+          <li><strong>Listas guardadas</strong> (Favoritos, Quiero ir, las tuyas): entra en <a href="https://takeout.google.com/" target="_blank" rel="noopener">Google Takeout</a>, pulsa «Anular selección», marca solo <em>Guardado</em> y crea la exportación. Cada lista viene como un archivo <code>.csv</code>.</li>
+          <li><strong>Sitios destacados</strong> (⭐): en Takeout, marca <em>Maps (tus sitios)</em>. Sube el archivo <code>.json</code> de sitios guardados, que trae las coordenadas.</li>
+          <li><strong>Mapa de My Maps</strong>: menú ⋮ → <em>Exportar a KML/KMZ</em> → marca «Exportar como KML».</li>
+          <li><strong>O copia los nombres</strong>: abre la lista en Google Maps y pega aquí los sitios, uno por línea. También valen enlaces largos de Google Maps (los cortos <code>maps.app.goo.gl</code> no se pueden leer sin la API: pon el nombre delante).</li>
+        </ol>
+      </details>
+      <label class="field">Archivo de la lista <span class="help">.csv, .json o .kml</span>
+        <input type="file" name="file" accept=".csv,.json,.geojson,.kml,text/csv,application/json,application/vnd.google-earth.kml+xml">
+      </label>
+      <label class="field">…o pega los sitios <span class="help">Uno por línea: «Casa Lucio», «Sala de Despiece · Calle de Ponzano, 11» o un enlace de Google Maps.</span>
+        <textarea name="text" rows="5" placeholder="Casa Lucio&#10;Sala de Despiece&#10;https://www.google.com/maps/place/…"></textarea>
+      </label>
+      <div class="sheet-actions">
+        <button class="btn btn-primary" type="submit">Leer lista</button>
+      </div>
+    </form>
+    <div id="gmaps-status" class="status-line" hidden><span class="spinner"></span><span></span></div>
+    <ul id="gmaps-results" class="results"></ul>
+    <div id="gmaps-foot" class="sheet-actions" hidden></div>
+    <p class="attrib">${ATTRIBUTION_HTML}</p>`);
+}
+
+/** ¿Ya está en la lista? Mismo nombre y, si ambos tienen coordenadas, a menos de 300 m. */
+function findDuplicate(it) {
+  if (!it.name) return null;
+  return state.places.find(p => sameName(p.name, it.name)
+    && (!hasCoords(p) || it.lat == null || distanceM(p, it) < 300)) || null;
+}
+
+async function readGmapsList(form) {
+  const file = form.file.files[0];
+  const text = form.text.value.trim();
+  if (!file && !text) { toast('Elige un archivo o pega los sitios'); return; }
+  let items;
+  try {
+    const parts = [];
+    if (file) {
+      if (/\.kmz$/i.test(file.name)) throw new Error('Los .kmz van comprimidos: exporta el mapa marcando «Exportar como KML».');
+      parts.push(...parseGoogleList(await file.text(), file.name));
+    }
+    if (text) parts.push(...parseGoogleList(text));
+    items = parts;
+  } catch (e) {
+    console.error(e);
+    toast('No se pudo leer la lista: ' + (e.message || e), 4500);
+    return;
+  }
+  if (!items.length) { toast('No se ha encontrado ningún sitio en la lista.', 3500); return; }
+
+  form.hidden = true;
+  const run = gImport = {
+    items: items.map(it => {
+      const dup = findDuplicate(it);
+      return { ...it, dup, checked: !dup, state: dup ? 'dup' : 'queued', match: null, how: null };
+    }),
+    running: true,
+    stopped: false,
+  };
+  paintGmapsList();
+
+  const todo = run.items.filter(it => it.state === 'queued');
+  for (let i = 0; i < todo.length; i++) {
+    if (gImport !== run || run.stopped) break;
+    const it = todo[i];
+    setGmapsStatus(`Buscando en OpenStreetMap ${i + 1} de ${todo.length}… (1 por segundo)`);
+    it.state = 'searching';
+    paintGmapsRow(it);
+    try {
+      const { place, how } = await matchPlace(it);
+      Object.assign(it, { match: place, how, state: place ? 'found' : 'notfound' });
+      if (!it.name && place?.name) it.name = place.name;
+      if (!it.dup && it.name) { it.dup = findDuplicate({ ...it, lat: place?.lat ?? it.lat, lon: place?.lon ?? it.lon }); if (it.dup) it.checked = false; }
+    } catch (e) {
+      console.error(e);
+      it.state = 'error';
+    }
+    if (gImport !== run) return; // se cerró la hoja
+    paintGmapsRow(it);
+  }
+  if (gImport !== run) return;
+  run.items.forEach(it => { if (it.state === 'queued' || it.state === 'searching') it.state = 'skipped'; });
+  run.running = false;
+  setGmapsStatus('');
+  paintGmapsList();
+}
+
+function setGmapsStatus(msg) {
+  const s = $('#gmaps-status');
+  if (!s) return;
+  s.hidden = !msg;
+  s.lastElementChild.textContent = msg;
+}
+
+function gmapsRowHtml(it, i) {
+  const o = it.match || {};
+  const name = it.name || o.name || 'Sitio sin nombre';
+  let st;
+  switch (it.state) {
+    case 'queued': st = 'En cola'; break;
+    case 'searching': st = 'Buscando…'; break;
+    case 'skipped': st = 'Sin buscar: se guardará con los datos de Google'; break;
+    case 'error': st = '⚠️ Error al buscar: se guardará con los datos de Google'; break;
+    case 'notfound': st = 'No está en OpenStreetMap: se guardará solo con el nombre'; break;
+    case 'dup': st = ''; break;
+    default: st = {
+      nombre: '✓ Encontrado en OpenStreetMap',
+      coordenadas: '✓ Encontrado en OpenStreetMap',
+      zona: '📍 Ubicado con el punto de Google (dirección de la zona)',
+      google: '📍 Ubicado con el punto de Google',
+      direccion: '📍 Ubicado por su dirección',
+    }[it.how] || '';
+  }
+  if (it.dup) st = `Ya lo tenéis en ${it.dup.status === 'probados' ? 'Probados' : 'Pendientes'}${st && it.state !== 'dup' ? ' · ' + st : ''}`;
+  const meta = [o.kind, o.cuisine].filter(Boolean).join(' · ');
+  const addr = [o.address || it.address, o.area, o.city].filter(Boolean).join(', ');
+  return `<li id="gm-${i}"><label class="result gm-row${it.dup ? ' gm-dup' : ''}">
+      <input type="checkbox" data-gm="${i}" ${it.checked ? 'checked' : ''}>
+      <span class="gm-body">
+        <span class="r-name">${KIND_EMOJI[o.kind] || '📍'} ${esc(name)}</span>
+        <span class="r-meta">${esc([st, meta].filter(Boolean).join(' — '))}</span>
+        ${addr ? `<span class="r-addr">${esc(addr)}</span>` : ''}
+        ${it.note ? `<span class="r-addr">📝 ${esc(it.note)}</span>` : ''}
+      </span>
+    </label></li>`;
+}
+
+function paintGmapsRow(it) {
+  const i = gImport?.items.indexOf(it);
+  const li = i >= 0 && $('#gm-' + i);
+  if (li) li.outerHTML = gmapsRowHtml(it, i);
+}
+
+function paintGmapsList() {
+  const list = $('#gmaps-results');
+  if (!list || !gImport) return;
+  list.innerHTML = gImport.items.map(gmapsRowHtml).join('');
+  paintGmapsFoot();
+}
+
+function paintGmapsFoot() {
+  const foot = $('#gmaps-foot');
+  if (!foot || !gImport) return;
+  const n = gImport.items.filter(it => it.checked).length;
+  const dups = gImport.items.filter(it => it.dup).length;
+  foot.hidden = false;
+  foot.innerHTML = gImport.running
+    ? `<button class="btn" type="button" data-action="gmaps-stop">Dejar de buscar</button>
+       <span class="muted small">${gImport.items.length} sitios en la lista${dups ? `, ${dups} ya los tenéis` : ''}.</span>`
+    : `<button class="btn btn-primary" type="button" data-action="gmaps-import" ${n ? '' : 'disabled'}>Añadir ${n} ${n === 1 ? 'sitio' : 'sitios'} a Pendientes</button>
+       <button class="btn btn-ghost" type="button" data-action="gmaps-again">Otra lista</button>`;
+}
+
+async function importGmaps() {
+  if (!gImport || gImport.running) return;
+  const chosen = gImport.items.filter(it => it.checked);
+  if (!chosen.length) return;
+  const now = Date.now();
+  const base = nextOrder('pendientes');
+  const places = chosen.map((it, k) => {
+    const o = it.match || {};
+    const lat = o.lat ?? it.lat ?? null;
+    const lon = o.lon ?? it.lon ?? null;
+    return {
+      id: uid(), createdAt: now, createdBy: me(), updatedAt: now, updatedBy: me(),
+      status: 'pendientes', order: base + k,
+      caption: '', author: '', thumbnail: '', photoIds: [], cover: '', review: null,
+      name: it.name || o.name || 'Sitio sin nombre',
+      kind: o.kind || 'Restaurante',
+      cuisine: o.cuisine || '',
+      price: null,
+      address: o.address || it.address || '',
+      area: o.area || '',
+      city: o.city || '',
+      description: '', dishes: [], eventDate: '',
+      social: o.social || '',
+      website: o.website || '',
+      url: '', platform: '',
+      notes: it.note || '',
+      lat: Number.isFinite(lat) ? lat : null,
+      lon: Number.isFinite(lon) ? lon : null,
+      osm: o.osm || '',
+      gmaps: it.gurl || '',
+    };
+  });
+  const btn = $('[data-action="gmaps-import"]');
+  if (btn) btn.disabled = true;
+  places.forEach(upsertLocal);
+  try {
+    await cloud.savePlaces(places);
+  } catch (e) {
+    onWriteError(e);
+    return;
+  }
+  gImport = null;
+  closeSheet();
+  if (location.hash !== '#pendientes') location.hash = '#pendientes'; else renderList();
+  const noCoords = places.filter(p => !hasCoords(p)).length;
+  toast(`${places.length} ${places.length === 1 ? 'sitio añadido' : 'sitios añadidos'} a Pendientes.` + (noCoords ? ` ${noCoords} sin ubicación: complétalos con «Editar datos → 📍 Buscar».` : ''), 4500);
 }
 
 // ---------- Formulario de sitio ----------
@@ -1314,6 +1532,9 @@ function bind() {
         }
         case 'manual-name': showForm(null, { name: $('#name-form [name=q]')?.value.trim() || '' }); break;
         case 'osm-fill': osmFill(a); break;
+        case 'gmaps-stop': if (gImport) gImport.stopped = true; break;
+        case 'gmaps-import': importGmaps(); break;
+        case 'gmaps-again': showAdd('gmaps'); break;
         case 'clear-filters': state.filters[state.tab] = emptyFilters(); state.search[state.tab] = ''; renderList(); break;
         case 'edit': showForm(state.places.find(p => p.id === id)); break;
         case 'review': showReview(id); break;
@@ -1390,6 +1611,7 @@ function bind() {
     const f = e.target;
     if (f.id === 'add-form') analyze(f);
     if (f.id === 'name-form') searchByName(f);
+    if (f.id === 'gmaps-form') readGmapsList(f);
     if (f.id === 'place-form') submitPlace(f);
     if (f.id === 'review-form') submitReview(f);
     if (f.id === 'setup-form') submitSetup(f);
@@ -1404,9 +1626,11 @@ function bind() {
   document.addEventListener('change', e => {
     if (e.target.id === 'photo-input' && e.target.files.length) { addReviewPhotos([...e.target.files]); e.target.value = ''; }
     if (e.target.id === 'import-file' && e.target.files[0]) { importData(e.target.files[0]); e.target.value = ''; }
+    if (e.target.dataset.gm !== undefined && gImport) { gImport.items[Number(e.target.dataset.gm)].checked = e.target.checked; paintGmapsFoot(); }
   });
 
   [$('#sheet'), $('#lightbox')].forEach(d => d.addEventListener('click', e => { if (e.target === d) d.close(); }));
+  $('#sheet').addEventListener('close', () => { gImport = null; }); // cerrar la hoja detiene la búsqueda en OpenStreetMap
 
   $('#save-settings').addEventListener('click', () => {
     store.set('ms.apiKey', $('#api-key').value.trim());
