@@ -17,6 +17,42 @@ const starsTxt = (r) => (r ? '★'.repeat(r) + '☆'.repeat(5 - r) : '');
 const fmtDate = (t) => (t ? new Date(t).toLocaleDateString('es-ES', { day: 'numeric', month: 'short', year: 'numeric' }) : '');
 const KIND_EMOJI = { 'Restaurante': '🍽️', 'Bar': '🍻', 'Cafetería': '☕', 'Pastelería / Panadería': '🥐', 'Heladería': '🍦', 'Food truck': '🚚', 'Mercado': '🧺', 'Evento': '🎪', 'Otro': '📍' };
 const AGAIN = { si: 'Volvería', quiza: 'Quizá volvería', no: 'No volvería' };
+// Categorías de reseña: un mismo sitio puede tener varias reseñas (p. ej. una de aperitivo y otra de cena)
+const CATEGORIES = {
+  desayuno: ['Desayuno', '🥐'], brunch: ['Brunch', '🥞'], aperitivo: ['Aperitivo', '🫒'], comida: ['Comida', '🍽️'],
+  cena: ['Cena', '🌙'], coctel: ['Cóctel', '🍸'], copas: ['Copas', '🍷'], postre: ['Postre', '🍰'], cafe: ['Café', '☕'], otro: ['Otro', '📍'],
+};
+const catLabel = (k) => (CATEGORIES[k] ? `${CATEGORIES[k][1]} ${CATEGORIES[k][0]}` : 'Sin categoría');
+const avgTxt = (n) => n.toLocaleString('es-ES', { maximumFractionDigits: 1 });
+
+/** Reseñas de la más reciente a la más antigua. */
+const sortReviews = (list) => [...list].sort((a, b) => (b.visitDate || '').localeCompare(a.visitDate || '') || (b.createdAt || b.updatedAt || 0) - (a.createdAt || a.updatedAt || 0));
+
+/**
+ * Cada sitio guarda sus reseñas en `reviews` (lista). `review` NO se guarda: es un resumen calculado
+ * (media de estrellas, última visita…) que usan las tarjetas, filtros, orden y mapa.
+ * Los sitios del formato antiguo (una sola `review`) se convierten aquí y se guardan así al editarlos.
+ */
+function normalizePlace(p) {
+  if (!Array.isArray(p.reviews)) {
+    p.reviews = p.review?.rating ? [{ id: 'r0', category: '', ...p.review, photoIds: p.photoIds || [] }] : [];
+  }
+  p.review = summarize(p.reviews);
+  return p;
+}
+
+function summarize(reviews) {
+  const rated = reviews.filter(r => r.rating);
+  if (!rated.length) return null;
+  const [last] = sortReviews(rated);
+  const avg = rated.reduce((s, r) => s + r.rating, 0) / rated.length;
+  return {
+    rating: Math.round(avg), avg, count: rated.length,
+    again: last.again || '', visitDate: last.visitDate || '',
+    text: rated.map(r => r.text).filter(Boolean).join(' '),
+    highlights: rated.map(r => r.highlights).filter(Boolean).join(', '),
+  };
+}
 
 const store = {
   get(k, d = '') { try { return localStorage.getItem(k) ?? d; } catch { return d; } },
@@ -65,7 +101,7 @@ const makeThumb = async (blob) => blobToDataUrl(await compressImage(blob, 800, 0
 const makeCover = async (dataUrl) => (dataUrl ? blobToDataUrl(await compressImage(await dataUrlToBlob(dataUrl), 160, 0.7)) : '');
 
 // ---------- Estado ----------
-const emptyFilters = () => ({ cuisine: new Set(), kind: new Set(), price: new Set(), city: new Set(), minRating: 0, again: new Set() });
+const emptyFilters = () => ({ cuisine: new Set(), kind: new Set(), price: new Set(), city: new Set(), minRating: 0, again: new Set(), category: new Set() });
 const state = {
   phase: 'loading', // loading | setup | login | denied | app
   user: null,       // { uid, name, email }
@@ -97,6 +133,7 @@ function onWriteError(e) {
 }
 
 function upsertLocal(p) {
+  normalizePlace(p);
   const i = state.places.findIndex(x => x.id === p.id);
   if (i >= 0) state.places[i] = p; else state.places.push(p);
 }
@@ -194,7 +231,7 @@ let unwatch = null;
 function startWatch() {
   if (unwatch) unwatch();
   unwatch = cloud.watchPlaces(list => {
-    state.places = list;
+    state.places = list.map(normalizePlace);
     if (state.phase !== 'app') {
       setPhase('app');
       loadMembers();
@@ -258,6 +295,7 @@ function visiblePlaces() {
   if (tab === 'probados') {
     if (f.minRating) items = items.filter(p => (p.review?.rating || 0) >= f.minRating);
     if (f.again.size) items = items.filter(p => f.again.has(p.review?.again || '—'));
+    if (f.category.size) items = items.filter(p => p.reviews.some(r => f.category.has(r.category || '—')));
   }
 
   const s = state.sort[tab];
@@ -276,7 +314,7 @@ function visiblePlaces() {
 
 function activeFilterCount(tab) {
   const f = state.filters[tab];
-  return f.cuisine.size + f.kind.size + f.price.size + f.city.size + f.again.size + (f.minRating ? 1 : 0);
+  return f.cuisine.size + f.kind.size + f.price.size + f.city.size + f.again.size + f.category.size + (f.minRating ? 1 : 0);
 }
 
 let sortable;
@@ -353,7 +391,9 @@ function cardHtml(p, rank, manual) {
     <div class="card-main">
       <p class="card-title">${rank ? `<span class="rank">#${rank}</span> ` : ''}${esc(p.name || 'Sin nombre')}</p>
       <div class="card-meta">
-        ${r?.rating ? `<span class="stars" aria-label="${r.rating} de 5">${starsTxt(r.rating)}</span>` : ''}
+        ${r?.rating ? `<span class="stars" aria-label="Media ${avgTxt(r.avg)} de 5">${starsTxt(r.rating)}</span>` : ''}
+        ${r?.count > 1 ? `<span class="muted">${r.count} reseñas</span>` : ''}
+        ${p.reviews.some(x => CATEGORIES[x.category]) ? `<span title="${esc([...new Set(p.reviews.map(x => CATEGORIES[x.category]?.[0]).filter(Boolean))].join(', '))}">${[...new Set(p.reviews.map(x => CATEGORIES[x.category]?.[1]).filter(Boolean))].join('')}</span>` : ''}
         ${meta.map(m => `<span>${esc(m)}</span>`).join('<span aria-hidden="true">·</span>')}
         ${p.eventDate ? `<span>📅 ${esc(p.eventDate)}</span>` : ''}
       </div>
@@ -387,6 +427,10 @@ function renderFilters() {
       ${[0, 3, 4, 5].map(v => `<button type="button" class="chip ${f.minRating === v ? 'on' : ''}" data-rating="${v}">${v ? '★'.repeat(v) + (v < 5 ? '+' : '') : 'Todas'}</button>`).join('')}
     </div></div>`;
     html += group('again', '¿Volveríais?', uniq(p => p.review?.again || '—'), v => AGAIN[v] || 'Sin indicar');
+    const cats = [...new Set(items.flatMap(p => p.reviews.map(r => r.category || '—')))];
+    const catOrder = Object.keys(CATEGORIES);
+    cats.sort((a, b) => (catOrder.indexOf(a) + 1 || 99) - (catOrder.indexOf(b) + 1 || 99));
+    html += group('category', 'Categoría de reseña', cats, catLabel);
   }
   if (!items.length) html = '<p class="muted small">Añade sitios para poder filtrarlos.</p>';
   html += `<div class="filters-foot"><button type="button" class="btn btn-ghost btn-sm" data-action="clear-filters">Quitar filtros</button></div>`;
@@ -1021,6 +1065,7 @@ async function showDetail(id) {
   const p = state.places.find(x => x.id === id);
   if (!p) return;
   const r = p.review;
+  const reviews = sortReviews(p.reviews || []);
   const rows = [
     ['Tipo', [p.kind, p.cuisine].filter(Boolean).join(' · ')],
     ['Precio', euros(p.price)],
@@ -1042,35 +1087,45 @@ async function showDetail(id) {
       <a class="btn btn-sm" href="${esc(mapsUrl(p))}" target="_blank" rel="noopener">🗺️ Google Maps</a>
       ${p.url ? `<a class="btn btn-sm" href="${esc(safeHref(p.url))}" target="_blank" rel="noopener">▶️ Ver vídeo (${esc(p.platform || 'enlace')})</a>` : ''}
     </div>
-    ${r ? `<div class="review-box">
+    ${reviews.length ? `<div class="reviews-head">
+        <strong>${reviews.length === 1 ? 'Nuestra reseña' : `Nuestras reseñas (${reviews.length})`}</strong>
+        ${r && reviews.length > 1 ? `<span class="muted small">Media <span class="stars">${starsTxt(r.rating)}</span> ${esc(avgTxt(r.avg))}</span>` : ''}
+      </div>` : ''}
+    ${reviews.map(rv => `<div class="review-box">
       <div class="row" style="justify-content:space-between">
-        <strong>Nuestra reseña</strong>
-        <span class="stars" aria-label="${r.rating} de 5">${starsTxt(r.rating)}</span>
+        <span class="cat-tag">${esc(catLabel(rv.category))}</span>
+        <span class="stars" aria-label="${rv.rating} de 5">${starsTxt(rv.rating)}</span>
       </div>
       <div class="card-meta" style="margin-top:4px">
-        ${r.visitDate ? `<span>Visitado el ${esc(new Date(r.visitDate).toLocaleDateString('es-ES'))}</span>` : ''}
-        ${r.spent ? `<span>${esc(r.spent)} € por persona</span>` : ''}
-        ${r.again ? `<span>${AGAIN[r.again]}</span>` : ''}
+        ${rv.visitDate ? `<span>Visitado el ${esc(new Date(rv.visitDate).toLocaleDateString('es-ES'))}</span>` : ''}
+        ${rv.spent ? `<span>${esc(rv.spent)} € por persona</span>` : ''}
+        ${rv.again ? `<span>${AGAIN[rv.again]}</span>` : ''}
       </div>
-      ${r.highlights ? `<div class="tagline">${r.highlights.split(',').map(s => s.trim()).filter(Boolean).map(d => `<span class="tag">👍 ${esc(d)}</span>`).join('')}</div>` : ''}
-      ${r.text ? `<p class="review-text">${esc(r.text)}</p>` : ''}
-      <div class="gallery" id="detail-gallery"></div>
-      ${albumUrl && p.photoIds?.length ? `<p class="small"><a href="${esc(safeHref(albumUrl))}" target="_blank" rel="noopener">Ver fotos originales en el álbum compartido</a></p>` : ''}
-      ${r.updatedBy ? `<p class="edited-by">Última edición: ${esc(personName(r.updatedBy))} · ${esc(fmtDate(r.updatedAt))}</p>` : ''}
-    </div>` : ''}
+      ${rv.highlights ? `<div class="tagline">${rv.highlights.split(',').map(s => s.trim()).filter(Boolean).map(d => `<span class="tag">👍 ${esc(d)}</span>`).join('')}</div>` : ''}
+      ${rv.text ? `<p class="review-text">${esc(rv.text)}</p>` : ''}
+      <div class="gallery" data-review-gallery="${esc(rv.id)}"></div>
+      <div class="row" style="justify-content:space-between;margin-top:6px">
+        <span class="edited-by" style="margin:0">${rv.updatedBy ? `Última edición: ${esc(personName(rv.updatedBy))} · ${esc(fmtDate(rv.updatedAt))}` : ''}</span>
+        <button class="btn btn-ghost btn-sm" type="button" data-action="review" data-id="${esc(p.id)}" data-rid="${esc(rv.id)}">✏️ Editar</button>
+      </div>
+    </div>`).join('')}
+    ${albumUrl && p.photoIds?.length ? `<p class="small"><a href="${esc(safeHref(albumUrl))}" target="_blank" rel="noopener">Ver fotos originales en el álbum compartido</a></p>` : ''}
     <p class="edited-by">Añadido por ${esc(personName(p.createdBy))}${p.createdAt ? ' · ' + esc(fmtDate(p.createdAt)) : ''}</p>
     <div class="sheet-actions">
-      <button class="btn btn-primary" type="button" data-action="review" data-id="${esc(p.id)}">${r ? '✏️ Editar reseña' : '⭐ Ya lo hemos probado'}</button>
+      <button class="btn btn-primary" type="button" data-action="review" data-id="${esc(p.id)}">${reviews.length ? '➕ Nueva reseña' : '⭐ Ya lo hemos probado'}</button>
       <button class="btn" type="button" data-action="edit" data-id="${esc(p.id)}">Editar datos</button>
       ${p.status === 'probados' ? `<button class="btn btn-ghost" type="button" data-action="to-pending" data-id="${esc(p.id)}">Mover a pendientes</button>` : ''}
       <span class="spacer"></span>
       <button class="btn btn-danger" type="button" data-action="delete" data-id="${esc(p.id)}">Eliminar</button>
     </div>`);
 
-  if (r && p.photoIds?.length) {
+  if (reviews.length && p.photoIds?.length) {
     const photos = await loadPhotos(p);
-    const g = $('#detail-gallery');
-    if (g) g.innerHTML = photos.map(ph => photoImg(ph, 'Foto de la reseña')).join('');
+    const byId = new Map(photos.map(ph => [ph.id, ph]));
+    reviews.forEach(rv => {
+      const g = $(`[data-review-gallery="${CSS.escape(rv.id)}"]`);
+      if (g) g.innerHTML = (rv.photoIds || []).map(id => byId.get(id)).filter(Boolean).map(ph => photoImg(ph, 'Foto de la reseña')).join('');
+    });
   }
 }
 
@@ -1093,20 +1148,30 @@ async function openLightbox(img) {
 }
 
 // ---------- Reseña conjunta ----------
-let reviewDraft = null; // { placeId, rating, photos: [...], removed: [...] }
+let reviewDraft = null; // { placeId, reviewId, rating, photos: [...], removed: [...] }
 
-async function showReview(id) {
+/** Abre el formulario de una reseña: la indicada por `rid` (editar) o una nueva. */
+async function showReview(id, rid = '') {
   const p = state.places.find(x => x.id === id);
   if (!p) return;
-  const r = p.review || {};
-  const existing = await loadPhotos(p);
-  reviewDraft = { placeId: id, rating: r.rating || 0, photos: existing, removed: [] };
+  const r = (rid && p.reviews.find(x => x.id === rid)) || {};
+  const editing = !!r.id;
+  const ids = new Set(r.photoIds || []);
+  const existing = editing && ids.size ? (await loadPhotos(p)).filter(ph => ids.has(ph.id)) : [];
+  reviewDraft = { placeId: id, reviewId: r.id || '', rating: r.rating || 0, photos: existing, removed: [] };
   const today = new Date().toISOString().slice(0, 10);
+  const used = new Set(p.reviews.map(x => x.category));
 
   openSheet(`
-    <h2>Reseña: ${esc(p.name)}</h2>
+    <h2>${editing ? 'Reseña' : 'Nueva reseña'}: ${esc(p.name)}</h2>
     ${r.updatedBy ? `<p class="edited-by">Última edición: ${esc(personName(r.updatedBy))} · ${esc(fmtDate(r.updatedAt))}</p>` : ''}
     <form id="review-form">
+      <div class="field">Categoría *
+        <div class="seg">
+          ${Object.entries(CATEGORIES).map(([k, [l, e]]) => `<input type="radio" id="cat-${k}" name="category" value="${k}" ${r.category === k ? 'checked' : ''}><label for="cat-${k}">${e} ${l}${!editing && used.has(k) ? ' ✓' : ''}</label>`).join('')}
+        </div>
+        ${!editing && used.size ? `<span class="help">✓ = ya tiene reseña de esa categoría (podéis añadir otra, p. ej. de otra visita).</span>` : ''}
+      </div>
       <div class="field">Valoración *
         <div class="star-input" id="star-input" role="radiogroup" aria-label="Valoración">
           ${[1, 2, 3, 4, 5].map(v => `<button type="button" data-star="${v}" aria-label="${v} estrellas">★</button>`).join('')}
@@ -1136,6 +1201,7 @@ async function showReview(id) {
       <div class="sheet-actions">
         <button class="btn btn-primary" type="submit">Guardar reseña</button>
         <button class="btn btn-ghost" type="button" data-action="detail" data-id="${esc(p.id)}">Cancelar</button>
+        ${editing ? `<span class="spacer"></span><button class="btn btn-danger" type="button" data-action="delete-review" data-id="${esc(p.id)}" data-rid="${esc(r.id)}">Borrar reseña</button>` : ''}
       </div>
     </form>`);
   paintStars();
@@ -1166,6 +1232,7 @@ async function addReviewPhotos(files) {
 }
 
 async function submitReview(form) {
+  if (!new FormData(form).get('category')) { toast('Elige la categoría (aperitivo, comida, cóctel…)'); return; }
   if (!reviewDraft.rating) { toast('Elige una valoración de 1 a 5 estrellas'); return; }
   const draft = reviewDraft;
   const newPhotos = draft.photos.filter(x => x.isNew);
@@ -1189,18 +1256,24 @@ async function submitReview(form) {
     cloud.deletePhoto(p.id, ph.id).catch(onWriteError);
     db.del('uploads', ph.id).catch(() => {});
   }
-  p.photoIds = draft.photos.map(x => x.id);
-  p.cover = draft.photos[0] ? await makeCover(draft.photos[0].thumb) : '';
-  p.review = {
+  const prev = base.reviews.find(x => x.id === draft.reviewId);
+  const review = {
+    id: prev?.id || uid(),
+    category: fd.get('category'),
     rating: draft.rating,
     visitDate: fd.get('visitDate') || '',
     spent: fd.get('spent') ? Number(fd.get('spent')) : null,
     again: fd.get('again') || '',
     highlights: fd.get('highlights').trim(),
     text: fd.get('text').trim(),
+    photoIds: draft.photos.map(x => x.id),
+    createdBy: prev?.createdBy || me(),
+    createdAt: prev?.createdAt || Date.now(),
     updatedBy: me(),
     updatedAt: Date.now(),
   };
+  p.reviews = prev ? base.reviews.map(x => (x.id === prev.id ? review : x)) : [...base.reviews, review];
+  await setPhotosAndCover(p, base, draft.photos);
   const wasPending = p.status !== 'probados';
   if (wasPending) { p.status = 'probados'; p.order = nextOrder('probados'); }
   savePlace(p);
@@ -1227,6 +1300,43 @@ async function submitReview(form) {
   if (msgs.length) toast(msgs.join(' '), msgs.length > 1 ? 4500 : 2600);
   if (location.hash !== '#probados') location.hash = '#probados'; else renderList();
   showDetail(p.id);
+}
+
+/**
+ * Recalcula las fotos del sitio (todas las de sus reseñas, de la más reciente a la más antigua)
+ * y la portada (primera foto). `known` son fotos con miniatura ya en memoria.
+ */
+async function setPhotosAndCover(p, base, known = []) {
+  p.photoIds = sortReviews(p.reviews).flatMap(r => r.photoIds || []);
+  const first = p.photoIds[0];
+  if (!first) { p.cover = ''; return; }
+  if (first === base.photoIds?.[0] && base.cover) { p.cover = base.cover; return; }
+  let thumb = known.find(x => x.id === first)?.thumb;
+  if (!thumb) { try { thumb = (await cloud.photos(p.id)).find(x => x.id === first)?.thumb; } catch { /* sin portada */ } }
+  p.cover = thumb ? await makeCover(thumb) : '';
+}
+
+async function deleteReview(id, rid) {
+  const base = state.places.find(x => x.id === id);
+  const rv = base?.reviews.find(x => x.id === rid);
+  if (!rv) return;
+  if (!confirm(`¿Borrar la reseña de ${catLabel(rv.category).toLowerCase()}${rv.photoIds?.length ? ' y sus fotos' : ''}? Se borrará para todos.`)) return;
+  const p = { ...base, reviews: base.reviews.filter(x => x.id !== rid) };
+  const ids = new Set(rv.photoIds || []);
+  let photos = [];
+  if (ids.size) { try { photos = (await cloud.photos(id)).filter(ph => ids.has(ph.id)); } catch { /* nada */ } }
+  for (const phId of ids) {
+    cloud.deletePhoto(id, phId).catch(onWriteError);
+    db.del('uploads', phId).catch(() => {});
+  }
+  const mine = photos.filter(ph => ph.gid && ph.gOwner === myEmail()).map(ph => ph.gid);
+  if (mine.length && gp.enabled() && gp.hasToken()) gp.removeFromAlbum(mine).catch(() => {});
+  await setPhotosAndCover(p, base);
+  savePlace(p);
+  reviewDraft = null;
+  toast('Reseña borrada');
+  renderList();
+  showDetail(id);
 }
 
 // ---------- Google Fotos ----------
@@ -1437,7 +1547,7 @@ async function importData(file) {
     if (!confirm(`¿Importar ${data.places.length} sitios a la lista compartida? Los que ya existan se sobrescribirán.`)) return;
     if (data.version === 2) {
       (data.photos || []).forEach(ph => { const { placeId, ...doc } = ph; cloud.savePhoto(placeId, doc).catch(onWriteError); });
-      data.places.forEach(p => upsertLocal(p));
+      data.places.forEach(upsertLocal); // normaliza las copias antiguas («review» → «reviews») antes de guardarlas
       await cloud.savePlaces(data.places);
     } else {
       // Copia de la versión anterior (fotos completas en base64)
@@ -1537,18 +1647,19 @@ function bind() {
         case 'gmaps-again': showAdd('gmaps'); break;
         case 'clear-filters': state.filters[state.tab] = emptyFilters(); state.search[state.tab] = ''; renderList(); break;
         case 'edit': showForm(state.places.find(p => p.id === id)); break;
-        case 'review': showReview(id); break;
+        case 'review': showReview(id, a.dataset.rid || ''); break;
+        case 'delete-review': deleteReview(id, a.dataset.rid); break;
         case 'detail': showDetail(id); break;
         case 'to-pending': {
           const p = { ...state.places.find(x => x.id === id), status: 'pendientes' };
           p.order = nextOrder('pendientes');
           savePlace(p);
-          closeSheet(); renderList(); toast('Movido a Pendientes (la reseña se conserva)');
+          closeSheet(); renderList(); toast('Movido a Pendientes (las reseñas se conservan)');
           break;
         }
         case 'delete': {
           const p = state.places.find(x => x.id === id);
-          if (!confirm(`¿Eliminar «${p.name}» de la lista? Se borrará para todos, con su reseña y fotos.`)) return;
+          if (!confirm(`¿Eliminar «${p.name}» de la lista? Se borrará para todos, con sus reseñas y fotos.`)) return;
           state.places = state.places.filter(x => x.id !== id);
           closeSheet(); renderList(); toast('Eliminado');
           cloud.deletePlace(id).then(photos => {

@@ -7,7 +7,7 @@ App web para llevar **entre varias personas una lista compartida** de restaurant
 - **Importar una lista de Google Maps**: subes la lista exportada de Google (o pegas los nombres) y la app busca cada sitio en OpenStreetMap. No usa ninguna API de Google.
 - **Pendientes / Probados**: son dos apartados separados. Al escribir la reseña, el sitio pasa a *Probados*.
 - **Ordenar por preferencia**: arrastráis los sitios (⠿) para hacer vuestro ranking. También se puede ordenar por precio, valoración, fecha o nombre.
-- **Reseña conjunta**: una por sitio, que podéis editar todos. Lleva estrellas, fecha, gasto, «¿volveríais?», lo mejor, texto y fotos, y guarda quién la editó por última vez.
+- **Reseñas conjuntas**: cada sitio puede tener varias, cada una con su categoría (desayuno, brunch, aperitivo, comida, cena, cóctel, copas, postre, café u otro). Todos podéis editarlas. Cada reseña lleva estrellas, fecha, gasto, «¿volveríais?», lo mejor, texto y fotos, y guarda quién la editó por última vez. La tarjeta muestra la media de estrellas, y en *Probados* se puede filtrar por categoría.
 - **Filtros** por tipo de comida, tipo de sitio, precio, ciudad y valoración, además de la búsqueda libre.
 - **Tiempo real y sin conexión**: lo que añade una persona le aparece al momento a la otra, y la app funciona aunque no haya red.
 - **Instalable** en el móvil. En Android aparece en el menú *Compartir* de Instagram y TikTok.
@@ -116,7 +116,7 @@ Recuerda añadir `localhost` en los dominios autorizados de Firebase Authenticat
 ```
 index.html            Página y vistas
 css/styles.css        Estilos (modo claro/oscuro)
-js/app.js             Listas, filtros, orden, reseña conjunta, fotos, ajustes
+js/app.js             Listas, filtros, orden, reseñas por categoría, fotos, ajustes
 js/cloud.js           Firebase: inicio de sesión, lista compartida en tiempo real
 js/osm.js             Búsqueda de sitios y direcciones en OpenStreetMap
 js/gmaps.js           Lectura de listas de Google Maps (Takeout CSV/JSON, KML, texto) sin API

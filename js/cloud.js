@@ -1,6 +1,6 @@
 // Lista compartida en Firebase (Firestore + inicio de sesión con Google).
 // Estructura:
-//   places/{placeId}                 un sitio (datos, orden, reseña conjunta, miniatura de portada)
+//   places/{placeId}                 un sitio (datos, orden, reseñas por categoría, miniatura de portada)
 //   places/{placeId}/photos/{id}     una foto: miniatura (dataURL) + id en Google Fotos de quien la subió
 //   config/members                   { owner, emails: [...], albumUrl }  (solo el propietario puede cambiarlo)
 // Quién puede leer/escribir lo deciden las reglas de seguridad de Firestore (ver README).
@@ -49,6 +49,8 @@ export function parseConfig(text) {
 }
 
 const clean = (o) => JSON.parse(JSON.stringify(o)); // Firestore no admite "undefined"
+// `review` es un resumen que la app calcula a partir de `reviews`: no se guarda
+const placeDoc = ({ review, ...rest }) => clean(rest);
 
 export const cloud = {
   ready: false,
@@ -85,13 +87,13 @@ export const cloud = {
       onError);
   },
 
-  savePlace(p) { return F.setDoc(F.doc(fs, 'places', p.id), clean(p)); },
+  savePlace(p) { return F.setDoc(F.doc(fs, 'places', p.id), placeDoc(p)); },
 
   /** Guarda varios sitios a la vez (p. ej. al reordenar). */
   async savePlaces(list) {
     for (let i = 0; i < list.length; i += 400) {
       const b = F.writeBatch(fs);
-      list.slice(i, i + 400).forEach(p => b.set(F.doc(fs, 'places', p.id), clean(p)));
+      list.slice(i, i + 400).forEach(p => b.set(F.doc(fs, 'places', p.id), placeDoc(p)));
       await b.commit();
     }
   },
