@@ -568,7 +568,6 @@ async function locateMissing() {
 // ---------- Ruleta ----------
 const WHEEL_MAX = 16; // con más sitios la ruleta muestra una muestra al azar (el ganador siempre está en ella)
 const WHEEL_R = 150;
-const WHEEL_COLORS = ['#e2553f', '#f2a51a', '#2f8a4e', '#3b7dd8', '#8e5bd6', '#d6457f', '#1f9e9a', '#c9762b'];
 const reduceMotion = () => window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
 
 function shuffle(a) {
@@ -634,13 +633,12 @@ function drawWheel() {
   const pt = (deg, r) => { const a = (deg - 90) * Math.PI / 180; return [(r * Math.cos(a)).toFixed(2), (r * Math.sin(a)).toFixed(2)]; };
   const fontSize = n > 12 ? 10 : n > 8 ? 12 : 13;
   const slices = shown.map((p, i) => {
-    // Con un número impar de colores alternos, el último no coincide con el primero
-    const color = WHEEL_COLORS[(n % WHEEL_COLORS.length === 1 && i === n - 1 ? 1 : i) % WHEEL_COLORS.length];
+    const color = i % 2 ? 'slice-dark' : 'slice-accent'; // colores de la app, alternos
     const mid = (i + 0.5) * seg;
     const shape = n === 1
-      ? `<circle r="${WHEEL_R}" fill="${color}"/>`
+      ? `<circle r="${WHEEL_R}" class="${color}"/>`
       : (() => { const [x1, y1] = pt(i * seg, WHEEL_R); const [x2, y2] = pt((i + 1) * seg, WHEEL_R);
-          return `<path d="M0 0 L${x1} ${y1} A${WHEEL_R} ${WHEEL_R} 0 ${seg > 180 ? 1 : 0} 1 ${x2} ${y2} Z" fill="${color}"/>`; })();
+          return `<path d="M0 0 L${x1} ${y1} A${WHEEL_R} ${WHEEL_R} 0 ${seg > 180 ? 1 : 0} 1 ${x2} ${y2} Z" class="${color}"/>`; })();
     const label = `${KIND_EMOJI[p.kind] || '📍'} ${shortName(p.name || 'Sin nombre', n > 12 ? 13 : 16)}`;
     // El texto va a lo largo del radio, del centro hacia fuera
     return `<g>${shape}<text transform="rotate(${(mid - 90).toFixed(2)}) translate(${WHEEL_R - 10} 0)" text-anchor="end" dominant-baseline="central" font-size="${fontSize}">${esc(label)}</text></g>`;
