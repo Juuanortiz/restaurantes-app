@@ -24,7 +24,8 @@
   <nav class="tabs" role="tablist" id="tabs" hidden>
     <a href="#pendientes" class="tab" data-tab="pendientes" role="tab">Pendientes <span class="count" id="count-pendientes">0</span></a>
     <a href="#probados" class="tab" data-tab="probados" role="tab">Probados <span class="count" id="count-probados">0</span></a>
-    <a href="#mapa" class="tab" data-tab="mapa" role="tab">🗺️ Mapa</a>
+    <a href="#mapa" class="tab" data-tab="mapa" role="tab" aria-label="Mapa">🗺️<span class="tab-label"> Mapa</span></a>
+    <a href="#ruleta" class="tab" data-tab="ruleta" role="tab" aria-label="Ruleta">🎲<span class="tab-label"> Ruleta</span></a>
     <a href="#ajustes" class="tab" data-tab="ajustes" role="tab" aria-label="Ajustes">⚙️</a>
   </nav>
 
@@ -57,6 +58,18 @@
       </div>
       <div id="map" class="map"></div>
       <p class="hint" id="map-hint"></p>
+    </section>
+
+    <!-- Ruleta -->
+    <section id="view-roulette" hidden>
+      <div class="filters roulette-filters" id="roulette-filters"></div>
+      <div class="wheel-wrap">
+        <div class="wheel-pointer" aria-hidden="true"></div>
+        <svg id="wheel" class="wheel" viewBox="-160 -160 320 320" role="img" aria-label="Ruleta de sitios"></svg>
+        <button class="wheel-center" id="wheel-spin" type="button">¡Girar!</button>
+      </div>
+      <p class="hint center" id="roulette-hint"></p>
+      <div id="roulette-result" class="roulette-result" aria-live="polite" hidden></div>
     </section>
 
     <!-- Ajustes -->

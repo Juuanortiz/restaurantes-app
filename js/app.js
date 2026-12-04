@@ -116,6 +116,7 @@ const state = {
   pendingShare: null,
   mapFilter: store.get('ms.mapFilter', 'todos'), // todos | pendientes | probados
   locating: false,
+  roulette: { status: store.get('ms.roulette.status', 'pendientes'), filters: emptyFilters(), angle: 0, spinning: false, shown: [], winner: null, key: '' },
 };
 
 const me = () => ({ name: state.user?.name || '', email: state.user?.email || '' });
@@ -161,6 +162,7 @@ function setPhase(phase, info = '') {
     $('#view-list').hidden = true;
     $('#view-settings').hidden = true;
     $('#view-map').hidden = true;
+    $('#view-roulette').hidden = true;
     renderGate(info);
   } else {
     route();
@@ -250,6 +252,7 @@ function refreshView() {
   if (state.phase !== 'app') return;
   if (state.tab === 'ajustes') renderCounts();
   else if (state.tab === 'mapa') renderMap();
+  else if (state.tab === 'ruleta') renderRoulette();
   else renderList();
 }
 
@@ -262,13 +265,15 @@ async function loadMembers() {
 function route() {
   if (state.phase !== 'app') return;
   const h = (location.hash || '#pendientes').slice(1);
-  state.tab = ['pendientes', 'probados', 'mapa', 'ajustes'].includes(h) ? h : 'pendientes';
+  state.tab = ['pendientes', 'probados', 'mapa', 'ruleta', 'ajustes'].includes(h) ? h : 'pendientes';
   $$('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === state.tab));
-  $('#view-list').hidden = state.tab === 'ajustes' || state.tab === 'mapa';
+  $('#view-list').hidden = !['pendientes', 'probados'].includes(state.tab);
   $('#view-settings').hidden = state.tab !== 'ajustes';
   $('#view-map').hidden = state.tab !== 'mapa';
+  $('#view-roulette').hidden = state.tab !== 'ruleta';
   if (state.tab === 'ajustes') renderSettings();
   else if (state.tab === 'mapa') renderMap();
+  else if (state.tab === 'ruleta') renderRoulette();
   else renderList();
 }
 
@@ -558,6 +563,184 @@ async function locateMissing() {
   }
   const fail = todo.length - ok;
   toast(`${ok} ${ok === 1 ? 'sitio ubicado' : 'sitios ubicados'} en el mapa.` + (fail ? ` ${fail} sin encontrar.` : ''), 3500);
+}
+
+// ---------- Ruleta ----------
+const WHEEL_MAX = 16; // con más sitios la ruleta muestra una muestra al azar (el ganador siempre está en ella)
+const WHEEL_R = 150;
+const WHEEL_COLORS = ['#e2553f', '#f2a51a', '#2f8a4e', '#3b7dd8', '#8e5bd6', '#d6457f', '#1f9e9a', '#c9762b'];
+const reduceMotion = () => window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+
+function shuffle(a) {
+  for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; }
+  return a;
+}
+
+/** Sitios de la lista elegida en la ruleta (sin aplicar los filtros). */
+function roulettePool() {
+  const st = state.roulette.status;
+  return state.places.filter(p => st === 'todos' || p.status === st);
+}
+
+function rouletteCandidates() {
+  const f = state.roulette.filters;
+  let items = roulettePool();
+  if (f.cuisine.size) items = items.filter(p => f.cuisine.has(p.cuisine || '—'));
+  if (f.kind.size) items = items.filter(p => f.kind.has(p.kind || '—'));
+  if (f.price.size) items = items.filter(p => f.price.has(String(p.price || 0)));
+  if (f.city.size) items = items.filter(p => f.city.has(p.city || '—'));
+  if (f.minRating) items = items.filter(p => (p.review?.rating || 0) >= f.minRating);
+  if (f.again.size) items = items.filter(p => f.again.has(p.review?.again || '—'));
+  return items;
+}
+
+function renderRouletteFilters() {
+  const r = state.roulette;
+  const f = r.filters;
+  const items = roulettePool();
+  const uniq = (fn) => [...new Set(items.map(fn))].sort((a, b) => a.localeCompare(b, 'es'));
+  const group = (key, label, values, fmt = v => v) => values.length < 2 && !f[key].size ? '' : `
+    <div class="filter-group"><div class="filter-label">${label}</div><div class="chips">
+      ${values.map(v => `<button type="button" class="chip ${f[key].has(v) ? 'on' : ''}" data-rfilter="${key}" data-value="${esc(v)}">${esc(fmt(v))}</button>`).join('')}
+    </div></div>`;
+
+  let html = `<div class="filter-group"><div class="filter-label">¿De qué lista?</div><div class="chips">
+    ${[['pendientes', 'Pendientes'], ['probados', 'Probados'], ['todos', 'Todos']].map(([v, l]) =>
+      `<button type="button" class="chip ${r.status === v ? 'on' : ''}" data-rstatus="${v}">${l}</button>`).join('')}
+  </div></div>`;
+  html += group('cuisine', 'Tipo de comida', uniq(p => p.cuisine || '—'), v => v === '—' ? 'Sin indicar' : v);
+  html += group('kind', 'Tipo de sitio', uniq(p => p.kind || '—'), v => v === '—' ? 'Sin indicar' : `${KIND_EMOJI[v] || ''} ${v}`.trim());
+  html += group('price', 'Precio', [...new Set(items.map(p => String(p.price || 0)))].sort(), v => v === '0' ? 'Sin precio' : euros(Number(v)));
+  html += group('city', 'Ciudad', uniq(p => p.city || '—'), v => v === '—' ? 'Sin indicar' : v);
+  if (r.status !== 'pendientes' && items.some(p => p.review?.rating)) {
+    html += `<div class="filter-group"><div class="filter-label">Valoración mínima</div><div class="chips">
+      ${[0, 3, 4, 5].map(v => `<button type="button" class="chip ${f.minRating === v ? 'on' : ''}" data-rrating="${v}">${v ? '★'.repeat(v) + (v < 5 ? '+' : '') : 'Todas'}</button>`).join('')}
+    </div></div>`;
+    html += group('again', '¿Volveríais?', uniq(p => p.review?.again || '—'), v => AGAIN[v] || 'Sin indicar');
+  }
+  const n = f.cuisine.size + f.kind.size + f.price.size + f.city.size + f.again.size + (f.minRating ? 1 : 0);
+  if (n) html += `<div class="filters-foot"><button type="button" class="btn btn-ghost btn-sm" data-action="roulette-clear">Quitar filtros</button></div>`;
+  $('#roulette-filters').innerHTML = html;
+}
+
+const shortName = (s, n = 16) => (s.length > n ? s.slice(0, n - 1).trimEnd() + '…' : s);
+
+function drawWheel() {
+  const shown = state.roulette.shown;
+  const svg = $('#wheel');
+  const n = shown.length;
+  if (!n) { svg.innerHTML = `<circle r="${WHEEL_R}" class="wheel-empty"/>`; return; }
+  const seg = 360 / n;
+  const pt = (deg, r) => { const a = (deg - 90) * Math.PI / 180; return [(r * Math.cos(a)).toFixed(2), (r * Math.sin(a)).toFixed(2)]; };
+  const fontSize = n > 12 ? 10 : n > 8 ? 12 : 13;
+  const slices = shown.map((p, i) => {
+    // Con un número impar de colores alternos, el último no coincide con el primero
+    const color = WHEEL_COLORS[(n % WHEEL_COLORS.length === 1 && i === n - 1 ? 1 : i) % WHEEL_COLORS.length];
+    const mid = (i + 0.5) * seg;
+    const shape = n === 1
+      ? `<circle r="${WHEEL_R}" fill="${color}"/>`
+      : (() => { const [x1, y1] = pt(i * seg, WHEEL_R); const [x2, y2] = pt((i + 1) * seg, WHEEL_R);
+          return `<path d="M0 0 L${x1} ${y1} A${WHEEL_R} ${WHEEL_R} 0 ${seg > 180 ? 1 : 0} 1 ${x2} ${y2} Z" fill="${color}"/>`; })();
+    const label = `${KIND_EMOJI[p.kind] || '📍'} ${shortName(p.name || 'Sin nombre', n > 12 ? 13 : 16)}`;
+    // El texto va a lo largo del radio, del centro hacia fuera
+    return `<g>${shape}<text transform="rotate(${(mid - 90).toFixed(2)}) translate(${WHEEL_R - 10} 0)" text-anchor="end" dominant-baseline="central" font-size="${fontSize}">${esc(label)}</text></g>`;
+  }).join('');
+  svg.innerHTML = `<g id="wheel-rot" style="transform: rotate(${state.roulette.angle}deg)">${slices}</g><circle r="${WHEEL_R}" class="wheel-rim"/>`;
+}
+
+function renderRoulette() {
+  renderCounts();
+  const r = state.roulette;
+  if (r.spinning) return; // no se redibuja a mitad de giro (p. ej. si llega un cambio de la lista compartida)
+  renderRouletteFilters();
+  const cands = rouletteCandidates();
+  // Solo se vuelve a barajar si cambia el conjunto de candidatos
+  const key = cands.map(p => p.id).sort().join('|');
+  if (key !== r.key) {
+    r.key = key;
+    r.shown = shuffle([...cands]).slice(0, WHEEL_MAX);
+    if (r.winner && !cands.some(p => p.id === r.winner)) r.winner = null;
+  } else {
+    r.shown = r.shown.map(p => state.places.find(x => x.id === p.id)).filter(Boolean); // datos actualizados
+  }
+  drawWheel();
+
+  const pool = roulettePool().length;
+  const btn = $('#wheel-spin');
+  btn.disabled = cands.length < 1;
+  $('#roulette-hint').textContent = !pool
+    ? 'Aún no hay sitios en esta lista.'
+    : !cands.length
+      ? 'Ningún sitio cumple los filtros.'
+      : cands.length > WHEEL_MAX
+        ? `${cands.length} sitios posibles (la ruleta muestra ${WHEEL_MAX} al azar, pero puede tocar cualquiera).`
+        : `${cands.length} ${cands.length === 1 ? 'sitio posible' : 'sitios posibles'}.`;
+  renderRouletteResult();
+}
+
+function renderRouletteResult() {
+  const box = $('#roulette-result');
+  const p = state.places.find(x => x.id === state.roulette.winner);
+  box.hidden = !p;
+  if (!p) { box.innerHTML = ''; return; }
+  const meta = [p.kind, p.cuisine, euros(p.price), [p.area, p.city].filter(Boolean).join(', ')].filter(Boolean);
+  const img = p.thumbnail || p.cover;
+  box.innerHTML = `
+    <div class="filter-label">🎉 Os toca…</div>
+    ${img ? `<img src="${esc(img)}" alt="" referrerpolicy="no-referrer" onerror="this.remove()">` : ''}
+    <h2>${KIND_EMOJI[p.kind] || '📍'} ${esc(p.name || 'Sin nombre')}</h2>
+    <div class="card-meta">
+      ${p.review?.rating ? `<span class="stars">${starsTxt(p.review.rating)}</span>` : ''}
+      ${meta.map(m => `<span>${esc(m)}</span>`).join('<span aria-hidden="true">·</span>')}
+    </div>
+    <div class="row" style="justify-content:center;margin-top:12px">
+      <button class="btn btn-primary" type="button" data-action="detail" data-id="${esc(p.id)}">Ver ficha</button>
+      <a class="btn" href="${esc(mapsUrl(p))}" target="_blank" rel="noopener">📍 Cómo llegar</a>
+      <button class="btn btn-ghost" type="button" data-action="roulette-spin">🔁 Otra vez</button>
+    </div>`;
+}
+
+function spinRoulette() {
+  const r = state.roulette;
+  if (r.spinning) return;
+  const cands = rouletteCandidates();
+  if (!cands.length) return;
+  const prev = r.winner;
+  // Se elige al azar entre TODOS los candidatos (si hay más de uno, evita repetir el anterior)
+  const options = cands.length > 1 ? cands.filter(p => p.id !== prev) : cands;
+  const win = options[Math.floor(Math.random() * options.length)];
+  if (!r.shown.some(p => p.id === win.id)) {
+    r.shown[Math.floor(Math.random() * r.shown.length)] = win;
+    drawWheel();
+  }
+  const n = r.shown.length;
+  const seg = 360 / n;
+  const idx = r.shown.findIndex(p => p.id === win.id);
+  const jitter = (Math.random() - 0.5) * seg * 0.7;
+  const want = ((360 - ((idx + 0.5) * seg + jitter)) % 360 + 360) % 360; // ángulo final para que quede bajo la flecha
+  const cur = ((r.angle % 360) + 360) % 360;
+  const fast = reduceMotion();
+  r.angle += (fast ? 0 : 360 * (5 + Math.floor(Math.random() * 3))) + ((want - cur + 360) % 360);
+  r.winner = null;
+  r.spinning = true;
+  renderRouletteResult();
+  $('#wheel-spin').disabled = true;
+
+  const rot = $('#wheel-rot');
+  const ms = fast ? 0 : 4200;
+  void rot.getBoundingClientRect(); // fuerza a aplicar el ángulo anterior antes de animar
+  rot.style.transition = fast ? 'none' : `transform ${ms}ms cubic-bezier(.12,.6,.12,1)`;
+  rot.style.transform = `rotate(${r.angle}deg)`;
+  setTimeout(() => {
+    rot.style.transition = '';
+    r.spinning = false;
+    r.winner = win.id;
+    if (state.tab === 'ruleta') {
+      renderRoulette();
+      $('#roulette-result').scrollIntoView({ behavior: fast ? 'auto' : 'smooth', block: 'nearest' });
+    }
+    navigator.vibrate?.(60);
+  }, ms + 50);
 }
 
 // ---------- Hoja modal ----------
@@ -1600,6 +1783,25 @@ function bind() {
   });
   $('#map-locate').addEventListener('click', locateMissing);
 
+  $('#roulette-filters').addEventListener('click', e => {
+    const chip = e.target.closest('.chip');
+    const r = state.roulette;
+    if (!chip || r.spinning) return;
+    if (chip.dataset.rstatus) {
+      r.status = chip.dataset.rstatus;
+      store.set('ms.roulette.status', r.status);
+      r.filters = emptyFilters(); // los valores posibles cambian con la lista
+    } else if (chip.dataset.rrating !== undefined) {
+      r.filters.minRating = Number(chip.dataset.rrating);
+    } else {
+      const set = r.filters[chip.dataset.rfilter];
+      const v = chip.dataset.value;
+      set.has(v) ? set.delete(v) : set.add(v);
+    }
+    renderRoulette();
+  });
+  $('#wheel-spin').addEventListener('click', spinRoulette);
+
   $('#filters').addEventListener('click', e => {
     const chip = e.target.closest('.chip');
     if (!chip) return;
@@ -1645,6 +1847,8 @@ function bind() {
         case 'gmaps-stop': if (gImport) gImport.stopped = true; break;
         case 'gmaps-import': importGmaps(); break;
         case 'gmaps-again': showAdd('gmaps'); break;
+        case 'roulette-spin': spinRoulette(); break;
+        case 'roulette-clear': if (!state.roulette.spinning) { state.roulette.filters = emptyFilters(); renderRoulette(); } break;
         case 'clear-filters': state.filters[state.tab] = emptyFilters(); state.search[state.tab] = ''; renderList(); break;
         case 'edit': showForm(state.places.find(p => p.id === id)); break;
         case 'review': showReview(id, a.dataset.rid || ''); break;
