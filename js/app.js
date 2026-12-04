@@ -271,6 +271,7 @@ function route() {
   $('#view-settings').hidden = state.tab !== 'ajustes';
   $('#view-map').hidden = state.tab !== 'mapa';
   $('#view-roulette').hidden = state.tab !== 'ruleta';
+  if (state.tab !== 'mapa') stopGeo();
   if (state.tab === 'ajustes') renderSettings();
   else if (state.tab === 'mapa') renderMap();
   else if (state.tab === 'ruleta') renderRoulette();
@@ -477,6 +478,7 @@ function popupHtml(p) {
     <strong>${esc(p.name || 'Sin nombre')}</strong>
     ${p.review?.rating ? `<span class="stars">${starsTxt(p.review.rating)}</span>` : `<span class="muted small">Pendiente</span>`}
     ${meta.length ? `<span class="muted small">${esc(meta.join(' · '))}</span>` : ''}
+    ${geo.pos ? `<span class="muted small">📍 A ${esc(fmtDistance(window.L.latLng(geo.pos).distanceTo([p.lat, p.lon])))} de ti</span>` : ''}
     <button class="btn btn-sm btn-primary" type="button" data-action="detail" data-id="${esc(p.id)}">Ver ficha</button>
   </div>`;
 }
@@ -498,8 +500,10 @@ function renderMap() {
       const b = e.popup.getElement()?.querySelector('[data-action="detail"]');
       if (b) b.onclick = () => showDetail(b.dataset.id);
     });
+    addLocateControl(L);
   }
   requestAnimationFrame(() => map.invalidateSize()); // el contenedor estaba oculto
+  autoStartGeo();
 
   const items = mapPlaces();
   const located = items.filter(hasCoords);
@@ -507,7 +511,7 @@ function renderMap() {
   // Los probados se pintan encima de los pendientes
   located.sort((a, b) => (a.status === 'probados') - (b.status === 'probados')).forEach(p => {
     L.marker([p.lat, p.lon], { icon: markerIcon(p), title: p.name || '', riseOnHover: true })
-      .bindPopup(popupHtml(p), { minWidth: 180, maxWidth: 240 })
+      .bindPopup(() => popupHtml(p), { minWidth: 180, maxWidth: 240 }) // función: la distancia se calcula al abrir
       .addTo(markerLayer);
   });
 
@@ -522,6 +526,98 @@ function renderMap() {
   $('#map-hint').textContent = !items.length
     ? 'Aún no hay sitios en esta lista.'
     : `${located.length} de ${items.length} sitios en el mapa.` + (notFound ? ` ${notFound} no se han encontrado: ponles la dirección con «Editar datos → 📍 Buscar».` : '');
+}
+
+// ---------- Mi ubicación ----------
+// El navegador pide permiso la primera vez que se pulsa el botón ◎. Si ya se concedió antes,
+// la ubicación se muestra sola al abrir el mapa. Se deja de seguir al salir de la pestaña (ahorra batería).
+const geo = { watchId: null, pos: null, accuracy: 0, dot: null, halo: null, btn: null, centerNext: false };
+
+function fmtDistance(m) {
+  return m < 1000 ? `${Math.round(m / 10) * 10} m` : `${(m / 1000).toLocaleString('es-ES', { maximumFractionDigits: 1 })} km`;
+}
+
+function addLocateControl(L) {
+  const Ctl = L.Control.extend({
+    options: { position: 'topleft' },
+    onAdd() {
+      const box = L.DomUtil.create('div', 'leaflet-bar');
+      const a = L.DomUtil.create('a', 'geo-btn', box);
+      a.href = '#';
+      a.role = 'button';
+      a.title = 'Mi ubicación';
+      a.setAttribute('aria-label', 'Mostrar mi ubicación');
+      a.textContent = '◎';
+      L.DomEvent.disableClickPropagation(box);
+      L.DomEvent.on(a, 'click', e => { L.DomEvent.preventDefault(e); onLocateClick(); });
+      geo.btn = a;
+      return box;
+    },
+  });
+  map.addControl(new Ctl());
+}
+
+function onLocateClick() {
+  if (geo.pos) map.setView(geo.pos, Math.max(map.getZoom(), 16));
+  startGeo(!geo.pos); // si ya se estaba siguiendo, no hace nada más
+}
+
+function startGeo(center) {
+  if (!('geolocation' in navigator)) { toast('Este navegador no permite obtener la ubicación.'); return; }
+  if (!window.isSecureContext) { toast('La ubicación solo funciona con https (o en localhost).', 4000); return; }
+  geo.centerNext = center;
+  if (geo.watchId !== null) return;
+  geo.btn?.classList.add('loading');
+  geo.watchId = navigator.geolocation.watchPosition(onGeo, onGeoError, { enableHighAccuracy: true, maximumAge: 15000, timeout: 20000 });
+}
+
+function stopGeo() {
+  if (geo.watchId !== null) navigator.geolocation.clearWatch(geo.watchId);
+  geo.watchId = null;
+  geo.btn?.classList.remove('loading');
+}
+
+function onGeo(position) {
+  const L = window.L;
+  const { latitude, longitude, accuracy } = position.coords;
+  geo.pos = [latitude, longitude];
+  geo.accuracy = accuracy;
+  store.set('ms.geo', '1');
+  geo.btn?.classList.remove('loading');
+  geo.btn?.classList.add('on');
+  if (!map) return;
+  if (!geo.dot) {
+    geo.halo = L.circle(geo.pos, { radius: accuracy, className: 'geo-halo', interactive: false }).addTo(map);
+    geo.dot = L.circleMarker(geo.pos, { radius: 8, className: 'geo-dot' }).bindTooltip('Estás aquí').addTo(map);
+  } else {
+    geo.halo.setLatLng(geo.pos).setRadius(accuracy);
+    geo.dot.setLatLng(geo.pos);
+  }
+  if (geo.centerNext) {
+    geo.centerNext = false;
+    map.setView(geo.pos, Math.max(map.getZoom(), 15));
+  }
+}
+
+function onGeoError(err) {
+  stopGeo();
+  if (err.code === err.PERMISSION_DENIED) {
+    store.set('ms.geo', '');
+    toast('Ubicación bloqueada. Para activarla, pulsa el candado 🔒 de la barra de direcciones y permite «Ubicación».', 6000);
+  } else if (err.code === err.TIMEOUT) {
+    toast('No se ha podido obtener la ubicación a tiempo. Vuelve a intentarlo.', 4000);
+  } else {
+    toast('No se ha podido obtener la ubicación.', 4000);
+  }
+}
+
+/** Al abrir el mapa: si ya se dio permiso antes, se muestra la ubicación sin preguntar. */
+async function autoStartGeo() {
+  if (geo.watchId !== null || store.get('ms.geo') !== '1' || !navigator.permissions) return;
+  try {
+    const st = await navigator.permissions.query({ name: 'geolocation' });
+    if (st.state === 'granted' && state.tab === 'mapa') startGeo(!geo.pos);
+  } catch { /* navegador sin Permissions API: se espera al botón */ }
 }
 
 /** Busca en OpenStreetMap las coordenadas de los sitios que no las tienen (1 por segundo). */

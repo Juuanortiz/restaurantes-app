@@ -350,3 +350,10 @@ dialog { color: var(--text); }
 .roulette-result .card-meta { justify-content: center; }
 @keyframes pop { from { transform: scale(.92); opacity: 0; } to { transform: none; opacity: 1; } }
 @media (prefers-reduced-motion: reduce) { .roulette-result { animation: none; } }
+
+/* Mi ubicación */
+.geo-btn { font-size: 1.25rem; line-height: 30px !important; font-weight: 700; color: #333 !important; cursor: pointer; }
+.geo-btn.on { color: #1a73e8 !important; }
+.geo-btn.loading { animation: spin 1.2s linear infinite; }
+.geo-dot { fill: #1a73e8; fill-opacity: 1; stroke: #fff; stroke-width: 3; }
+.geo-halo { fill: #1a73e8; fill-opacity: .12; stroke: #1a73e8; stroke-opacity: .35; stroke-width: 1; }
