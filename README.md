@@ -8,6 +8,7 @@ App web para llevar **entre varias personas una lista compartida** de restaurant
 - **Pendientes / Probados**: son dos apartados separados. Al escribir la reseña, el sitio pasa a *Probados*.
 - **Ordenar por preferencia**: arrastráis los sitios (⠿) para hacer vuestro ranking. También se puede ordenar por precio, valoración, fecha o nombre.
 - **Reseñas conjuntas**: cada sitio puede tener varias, cada una con su categoría (desayuno, brunch, aperitivo, comida, cena, cóctel, copas, postre, café u otro). Todos podéis editarlas. Cada reseña lleva estrellas, fecha, gasto, «¿volveríais?», lo mejor, texto y fotos, y guarda quién la editó por última vez. La tarjeta muestra la media de estrellas, y en *Probados* se puede filtrar por categoría.
+- **✨ Wrapped**: vuestro resumen del año, al estilo Spotify, en diapositivas a pantalla completa. Cuenta las visitas (cada sitio y día con reseña), los sitios nuevos y los repetidos, el mes y el día favoritos, las rachas, los kilómetros recorridos de sitio en sitio por Madrid (con el recorrido dibujado), los barrios, las cocinas, las notas y el gasto. Con esos datos os asigna una personalidad gastronómica (Trotamundos, Fieles al barrio, Noctámbulos, Exploradores…) y se puede compartir como texto.
 - **Filtros** por tipo de comida, tipo de sitio, precio, ciudad y valoración, además de la búsqueda libre.
 - **Tiempo real y sin conexión**: lo que añade una persona le aparece al momento a la otra, y la app funciona aunque no haya red.
 - **Instalable** en el móvil. En Android aparece en el menú *Compartir* de Instagram y TikTok.
@@ -119,6 +120,7 @@ css/styles.css        Estilos (modo claro/oscuro)
 js/app.js             Listas, filtros, orden, reseñas por categoría, fotos, ajustes
 js/cloud.js           Firebase: inicio de sesión, lista compartida en tiempo real
 js/osm.js             Búsqueda de sitios y direcciones en OpenStreetMap
+js/wrapped.js         Wrapped: estadísticas del año, personalidades y diapositivas
 js/gmaps.js           Lectura de listas de Google Maps (Takeout CSV/JSON, KML, texto) sin API
 js/extract.js         Lectura del vídeo, análisis de la descripción y extracción con Claude
 js/gphotos.js         Subida y lectura de fotos en Google Fotos

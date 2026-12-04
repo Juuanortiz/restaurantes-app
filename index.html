@@ -26,6 +26,7 @@
     <a href="#probados" class="tab" data-tab="probados" role="tab">Probados <span class="count" id="count-probados">0</span></a>
     <a href="#mapa" class="tab" data-tab="mapa" role="tab" aria-label="Mapa">🗺️<span class="tab-label"> Mapa</span></a>
     <a href="#ruleta" class="tab" data-tab="ruleta" role="tab" aria-label="Ruleta">🎲<span class="tab-label"> Ruleta</span></a>
+    <a href="#wrapped" class="tab" data-tab="wrapped" role="tab" aria-label="Wrapped">✨<span class="tab-label"> Wrapped</span></a>
     <a href="#ajustes" class="tab" data-tab="ajustes" role="tab" aria-label="Ajustes">⚙️</a>
   </nav>
 
@@ -70,6 +71,12 @@
       </div>
       <p class="hint center" id="roulette-hint"></p>
       <div id="roulette-result" class="roulette-result" aria-live="polite" hidden></div>
+    </section>
+
+    <!-- Wrapped -->
+    <section id="view-wrapped" hidden>
+      <div class="chips w-years" id="wrapped-years"></div>
+      <div id="wrapped-body"></div>
     </section>
 
     <!-- Ajustes -->
@@ -156,6 +163,9 @@
     <button class="sheet-close" type="button" aria-label="Cerrar" data-close>×</button>
     <img id="lightbox-img" alt="" />
   </dialog>
+
+  <!-- Wrapped a pantalla completa -->
+  <dialog id="wrapped" class="wrapped" aria-label="Vuestro Wrapped"></dialog>
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 </body>

@@ -7,6 +7,7 @@ import { gp } from './gphotos.js';
 import { cloud, getConfig, setConfig, parseConfig } from './cloud.js';
 import { searchPlaces, findPlace, matchPlace, sameName, distanceM, ATTRIBUTION_HTML } from './osm.js';
 import { parseGoogleList } from './gmaps.js';
+import { wrappedYears, computeWrapped, buildSlides, previewHtml, openStory, shareText } from './wrapped.js';
 
 // ---------- Utilidades ----------
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -117,6 +118,7 @@ const state = {
   mapFilter: store.get('ms.mapFilter', 'todos'), // todos | pendientes | probados
   locating: false,
   roulette: { status: store.get('ms.roulette.status', 'pendientes'), filters: emptyFilters(), angle: 0, spinning: false, shown: [], winner: null, key: '' },
+  wrapped: { period: '', stats: null },
 };
 
 const me = () => ({ name: state.user?.name || '', email: state.user?.email || '' });
@@ -163,6 +165,7 @@ function setPhase(phase, info = '') {
     $('#view-settings').hidden = true;
     $('#view-map').hidden = true;
     $('#view-roulette').hidden = true;
+    $('#view-wrapped').hidden = true;
     renderGate(info);
   } else {
     route();
@@ -253,6 +256,7 @@ function refreshView() {
   if (state.tab === 'ajustes') renderCounts();
   else if (state.tab === 'mapa') renderMap();
   else if (state.tab === 'ruleta') renderRoulette();
+  else if (state.tab === 'wrapped') renderWrapped();
   else renderList();
 }
 
@@ -265,15 +269,17 @@ async function loadMembers() {
 function route() {
   if (state.phase !== 'app') return;
   const h = (location.hash || '#pendientes').slice(1);
-  state.tab = ['pendientes', 'probados', 'mapa', 'ruleta', 'ajustes'].includes(h) ? h : 'pendientes';
+  state.tab = ['pendientes', 'probados', 'mapa', 'ruleta', 'wrapped', 'ajustes'].includes(h) ? h : 'pendientes';
   $$('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === state.tab));
   $('#view-list').hidden = !['pendientes', 'probados'].includes(state.tab);
   $('#view-settings').hidden = state.tab !== 'ajustes';
   $('#view-map').hidden = state.tab !== 'mapa';
   $('#view-roulette').hidden = state.tab !== 'ruleta';
+  $('#view-wrapped').hidden = state.tab !== 'wrapped';
   if (state.tab === 'ajustes') renderSettings();
   else if (state.tab === 'mapa') renderMap();
   else if (state.tab === 'ruleta') renderRoulette();
+  else if (state.tab === 'wrapped') renderWrapped();
   else renderList();
 }
 
@@ -739,6 +745,40 @@ function spinRoulette() {
     }
     navigator.vibrate?.(60);
   }, ms + 50);
+}
+
+// ---------- Wrapped ----------
+function renderWrapped() {
+  renderCounts();
+  const w = state.wrapped;
+  const years = wrappedYears(state.places);
+  const thisYear = String(new Date().getFullYear());
+  if (w.period !== 'todo' && !years.includes(w.period)) w.period = years.includes(thisYear) ? thisYear : (years[0] || '');
+  const opts = years.length > 1 ? [...years, 'todo'] : years;
+  $('#wrapped-years').innerHTML = opts.length > 1
+    ? opts.map(y => `<button type="button" class="chip ${w.period === y ? 'on' : ''}" data-wyear="${esc(y)}">${y === 'todo' ? 'Desde siempre' : esc(y)}</button>`).join('')
+    : '';
+  w.stats = w.period ? computeWrapped(state.places, w.period) : null;
+  $('#wrapped-body').innerHTML = w.stats
+    ? previewHtml(w.stats) + '<p class="hint">Cada reseña cuenta como una visita en su «Fecha de la visita» (varias reseñas del mismo sitio el mismo día son una sola visita). La distancia es la suma en línea recta entre sitios visitados uno detrás de otro.</p>'
+    : `<div class="empty"><div class="big">✨</div><p>Aún no hay visitas para hacer vuestro Wrapped.</p><p class="small">Cuando escribáis reseñas con la fecha de la visita, aquí aparecerá vuestro resumen del año: kilómetros recorridos, sitio de confianza, personalidad gastronómica…</p></div>`;
+}
+
+function openWrapped() {
+  const s = state.wrapped.stats;
+  if (s) openStory(buildSlides(s, { categories: CATEGORIES, kindEmoji: KIND_EMOJI }));
+}
+
+async function shareWrapped() {
+  const s = state.wrapped.stats;
+  if (!s) return;
+  const text = shareText(s);
+  try {
+    if (navigator.share) { await navigator.share({ text }); return; }
+  } catch (e) {
+    if (e?.name === 'AbortError') return;
+  }
+  try { await navigator.clipboard.writeText(text); toast('Resumen copiado. Pégalo donde quieras.'); } catch { prompt('Copia el resumen:', text); }
 }
 
 // ---------- Hoja modal ----------
@@ -1799,6 +1839,12 @@ function bind() {
     renderRoulette();
   });
   $('#wheel-spin').addEventListener('click', spinRoulette);
+  $('#wrapped-years').addEventListener('click', e => {
+    const chip = e.target.closest('[data-wyear]');
+    if (!chip) return;
+    state.wrapped.period = chip.dataset.wyear;
+    renderWrapped();
+  });
 
   $('#filters').addEventListener('click', e => {
     const chip = e.target.closest('.chip');
@@ -1846,6 +1892,8 @@ function bind() {
         case 'gmaps-import': importGmaps(); break;
         case 'gmaps-again': showAdd('gmaps'); break;
         case 'roulette-spin': spinRoulette(); break;
+        case 'wrapped-open': openWrapped(); break;
+        case 'wrapped-share': shareWrapped(); break;
         case 'roulette-clear': if (!state.roulette.spinning) { state.roulette.filters = emptyFilters(); renderRoulette(); } break;
         case 'clear-filters': state.filters[state.tab] = emptyFilters(); state.search[state.tab] = ''; renderList(); break;
         case 'edit': showForm(state.places.find(p => p.id === id)); break;
