@@ -6,6 +6,8 @@ App web para llevar **entre varias personas una lista compartida** de restaurant
 - **Añadir por nombre**: buscas «Casa Lucio Madrid» y eliges el sitio. Los datos salen de OpenStreetMap.
 - **Importar una lista de Google Maps**: subes la lista exportada de Google (o pegas los nombres) y la app busca cada sitio en OpenStreetMap. No usa ninguna API de Google.
 - **Pendientes / Probados**: son dos apartados separados. Al escribir la reseña, el sitio pasa a *Probados*.
+- **📅 Reservado**: cuando ya habéis reservado un sitio, pulsad *📅 Reservado* en su ficha (o *Hemos reservado* en la ruleta) y poned el día (por defecto, hoy), la hora, las personas y una nota. El sitio sube a *Reservados*, arriba de Pendientes, hasta que escribáis la reseña. Al escribirla, la fecha de la visita y la categoría probable (comida, cena…) ya vienen puestas, y la reserva se da por hecha. Desde la ficha se puede añadir a Google Calendar o descargar como `.ics`, con un aviso 1 hora antes.
+- **🔔 Actividad y notificaciones**: la campana muestra las próximas reservas y lo último que ha hecho cada uno (sitios añadidos, reseñas, reservas, ruleta). En *Ajustes → Notificaciones*, cada móvil elige de qué quiere avisos y activa los recordatorios de reservas: ese día, un rato antes y después, para escribir la reseña.
 - **Ordenar por preferencia**: arrastráis los sitios (⠿) para hacer vuestro ranking. También se puede ordenar por precio, valoración, fecha o nombre.
 - **Reseñas conjuntas**: cada sitio puede tener varias, cada una con su categoría (desayuno, brunch, aperitivo, comida, cena, cóctel, copas, postre, café u otro). Todos podéis editarlas. Cada reseña lleva estrellas, fecha, gasto, «¿volveríais?», lo mejor, texto y fotos, y guarda quién la editó por última vez. La tarjeta muestra la media de estrellas, y en *Probados* se puede filtrar por categoría.
 - **Filtros** por tipo de comida, tipo de sitio, precio, ciudad y valoración, además de la búsqueda libre.
@@ -40,6 +42,7 @@ En GitHub, ve a **Settings → Pages → Source: Deploy from a branch → `main`
    - Edición *Standard*, ubicación en Europa (por ejemplo, `europe-southwest1`, Madrid) y **modo de producción**.
    - En la pestaña **Reglas**, pega el contenido de [`firestore.rules`](firestore.rules) y **cambia `TU_CORREO@gmail.com` por tu correo**. Pulsa **Publicar**.
    - Esas reglas hacen que **solo tú y las cuentas que autorices** podáis leer o escribir. Tu correo queda solo en la consola de Firebase, no en este repositorio.
+   - **Si ya teníais la app configurada**, vuelve a pegar las reglas cuando se actualicen (por ejemplo, la sección `activity` del historial de notificaciones) y pulsa **Publicar**. Mientras no lo hagas, la app funciona, pero sin historial ni avisos de actividad.
 5. Abre la web, pega la configuración del paso 2 y entra con Google.
 
 ### 3. Invitar a la otra persona
@@ -66,6 +69,17 @@ Sin Google Fotos, la lista guarda una versión reducida de cada foto (800 px), q
 - La app **solo ve las fotos que ella misma ha subido**. Las que añadáis a mano en Google Fotos no aparecen en la app.
 - Si quitas una foto o borras un sitio, la foto sale del álbum, pero **sigue en tu biblioteca** de Google Fotos (la API no permite borrarla).
 - Sin conexión, las fotos quedan **pendientes** en el móvil y se suben con *Ajustes → Subir fotos pendientes*.
+
+## Notificaciones: qué llega y cuándo
+
+La app no tiene servidor propio, así que no puede enviar notificaciones *push* como una app nativa:
+
+| Aviso | App abierta o en segundo plano | App cerrada |
+|---|---|---|
+| Lo que hace la otra persona (sitios, reseñas, reservas, ruleta) | Al momento | Al volver a abrirla (resumen en 🔔) |
+| Recordatorios de reservas | A su hora | Solo en Android (Chrome/Edge) con la app **instalada**. El móvil decide cuándo despierta a la app, normalmente como mucho cada hora, así que pueden llegar con retraso |
+
+En iPhone, las notificaciones solo funcionan con la app añadida a la pantalla de inicio (iOS 16.4 o posterior). Para no perderte una reserva, añádela también al calendario desde su ficha.
 
 ## Cómo saca los datos de un vídeo
 
@@ -95,7 +109,7 @@ Los enlaces cortos (`maps.app.goo.gl`) no se pueden leer sin la API de Google: s
 
 | Dato | Dónde |
 |---|---|
-| Sitios, reseñas, orden y miniaturas | Firestore (vuestro proyecto de Firebase). Solo pueden leerlos las cuentas autorizadas por las reglas. |
+| Sitios, reseñas, reservas, orden, miniaturas e historial de actividad | Firestore (vuestro proyecto de Firebase). Solo pueden leerlos las cuentas autorizadas por las reglas. |
 | Fotos originales | Google Fotos de quien las sube, en un álbum privado hasta que lo compartáis |
 | Configuración de Firebase, ID de cliente de Google y clave de Anthropic | En el navegador de cada dispositivo. **Nunca en el repositorio.** |
 | Lista de miembros y correo del propietario | Firestore y consola de Firebase |
@@ -123,6 +137,7 @@ js/gmaps.js           Lectura de listas de Google Maps (Takeout CSV/JSON, KML, t
 js/extract.js         Lectura del vídeo, análisis de la descripción y extracción con Claude
 js/gphotos.js         Subida y lectura de fotos en Google Fotos
 js/db.js              Almacenamiento local (fotos pendientes de subir)
+js/remind-core.js     Recordatorios de reservas (lo usan la página y el service worker)
 firestore.rules       Reglas de seguridad para pegar en Firebase
 sw.js                 Service worker (instalación y uso sin conexión)
 manifest.webmanifest  Datos de la app instalable y "Compartir con…"

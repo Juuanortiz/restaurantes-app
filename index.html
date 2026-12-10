@@ -18,7 +18,10 @@
 <body>
   <header class="topbar">
     <h1 class="brand"><span aria-hidden="true">🍽️</span> Mis Sitios</h1>
-    <button class="btn btn-primary" id="btn-add" type="button" hidden>+ Añadir</button>
+    <div class="top-actions">
+      <button class="btn btn-ghost icon-btn" id="btn-activity" type="button" aria-label="Actividad" title="Actividad" hidden>🔔<span class="badge dot-badge" id="activity-badge" hidden></span></button>
+      <button class="btn btn-primary" id="btn-add" type="button" hidden>+ Añadir</button>
+    </div>
   </header>
 
   <nav class="tabs" role="tablist" id="tabs" hidden>
@@ -41,6 +44,7 @@
         <button class="btn btn-ghost" id="btn-filters" type="button" aria-expanded="false">Filtros <span id="filter-badge" class="badge" hidden></span></button>
       </div>
       <div id="filters" class="filters" hidden></div>
+      <div id="reserved" class="reserved" hidden></div>
       <p class="hint" id="drag-hint" hidden>Arrastra ⠿ para ordenar según vuestra preferencia.</p>
       <ul id="list" class="cards"></ul>
       <div id="empty" class="empty" hidden></div>
@@ -84,6 +88,18 @@
         <h2>Lista compartida</h2>
         <p class="muted">Solo estas cuentas de Google pueden ver y editar la lista. El propietario es el único que puede cambiarlas.</p>
         <div id="members-body"></div>
+      </div>
+
+      <div class="panel" id="notif-panel">
+        <h2>Notificaciones</h2>
+        <p class="muted">Avisos cuando otra persona añade sitios, escribe reseñas, reserva o gira la ruleta, y recordatorios de vuestras reservas. Se activan en cada móvil.</p>
+        <p id="notif-status" class="status-line"></p>
+        <div class="row">
+          <button class="btn btn-primary" id="notif-enable" type="button">Activar notificaciones</button>
+          <button class="btn btn-ghost" id="notif-test" type="button" hidden>Probar</button>
+        </div>
+        <div id="notif-types" class="checks"></div>
+        <p class="muted small">Con la app abierta (o en segundo plano) los avisos llegan al momento. Con la app cerrada, solo Android con la app instalada recuerda las reservas, y el móvil decide cuándo (puede retrasarse). Para no perderte una reserva, añádela también al calendario desde su ficha.</p>
       </div>
 
       <div class="panel" id="gp-panel">

@@ -3,6 +3,7 @@
 //   places/{placeId}                 un sitio (datos, orden, reseñas por categoría, miniatura de portada)
 //   places/{placeId}/photos/{id}     una foto: miniatura (dataURL) + id en Google Fotos de quien la subió
 //   config/members                   { owner, emails: [...], albumUrl }  (solo el propietario puede cambiarlo)
+//   activity/{id}                    historial: quién añadió, reseñó, reservó o giró la ruleta (para las notificaciones)
 // Quién puede leer/escribir lo deciden las reglas de seguridad de Firestore (ver README).
 // Las escrituras no se esperan en la interfaz: Firestore las aplica al momento en local y las envía
 // al servidor cuando hay conexión (funciona sin conexión gracias a la caché persistente).
@@ -115,6 +116,14 @@ export const cloud = {
   savePhoto(placeId, photo) { return F.setDoc(F.doc(fs, 'places', placeId, 'photos', photo.id), clean(photo)); },
   updatePhoto(placeId, id, data) { return F.setDoc(F.doc(fs, 'places', placeId, 'photos', id), clean(data), { merge: true }); },
   deletePhoto(placeId, id) { return F.deleteDoc(F.doc(fs, 'places', placeId, 'photos', id)); },
+
+  /** Últimas entradas del historial de actividad, en tiempo real. */
+  watchActivity(onData, onError, max = 40) {
+    const q = F.query(F.collection(fs, 'activity'), F.orderBy('at', 'desc'), F.limit(max));
+    return F.onSnapshot(q, snap => onData(snap.docs.map(d => ({ ...d.data(), id: d.id }))), onError);
+  },
+
+  logActivity(a) { return F.setDoc(F.doc(fs, 'activity', a.id), clean(a)); },
 
   async getMembers() {
     const s = await F.getDoc(F.doc(fs, 'config', 'members'));
