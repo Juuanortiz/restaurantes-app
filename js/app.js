@@ -7,7 +7,6 @@ import { gp } from './gphotos.js';
 import { cloud, getConfig, setConfig, parseConfig } from './cloud.js';
 import { searchPlaces, findPlace, matchPlace, sameName, distanceM, ATTRIBUTION_HTML } from './osm.js';
 import { parseGoogleList } from './gmaps.js';
-import { wrappedYears, computeWrapped, buildSlides, previewHtml, openStory, shareText } from './wrapped.js';
 import './remind-core.js'; // self.MSRemind: recordatorios de reservas (compartido con el service worker)
 
 // ---------- Utilidades ----------
@@ -149,7 +148,6 @@ const state = {
   mapFilter: store.get('ms.mapFilter', 'todos'), // todos | pendientes | probados
   locating: false,
   roulette: { status: store.get('ms.roulette.status', 'pendientes'), filters: emptyFilters(), angle: 0, spinning: false, shown: [], winner: null, key: '' },
-  wrapped: { period: '', stats: null },
   activity: [],       // historial compartido (últimas entradas)
   activityError: '',  // p. ej. permission-denied si las reglas de Firestore no incluyen «activity»
   pendingOpen: null,  // id de sitio que abrir al arrancar (al tocar una notificación)
