@@ -35,6 +35,11 @@ service cloud.firestore {
       }
     }
 
+    // Historial de actividad (notificaciones): lo leen y escriben los miembros
+    match /activity/{activityId} {
+      allow read, write: if isMember();
+    }
+
     // Todo lo demás, cerrado
     match /{document=**} {
       allow read, write: if false;

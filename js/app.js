@@ -8,6 +8,7 @@ import { cloud, getConfig, setConfig, parseConfig } from './cloud.js';
 import { searchPlaces, findPlace, matchPlace, sameName, distanceM, ATTRIBUTION_HTML } from './osm.js';
 import { parseGoogleList } from './gmaps.js';
 import { wrappedYears, computeWrapped, buildSlides, previewHtml, openStory, shareText } from './wrapped.js';
+import './remind-core.js'; // self.MSRemind: recordatorios de reservas (compartido con el service worker)
 
 // ---------- Utilidades ----------
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -25,6 +26,36 @@ const CATEGORIES = {
 };
 const catLabel = (k) => (CATEGORIES[k] ? `${CATEGORIES[k][1]} ${CATEGORIES[k][0]}` : 'Sin categoría');
 const avgTxt = (n) => n.toLocaleString('es-ES', { maximumFractionDigits: 1 });
+const pad = (n) => String(n).padStart(2, '0');
+/** Fecha local AAAA-MM-DD (toISOString daría la de UTC, que de madrugada es el día anterior). */
+const localISO = (d = new Date()) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const dayOffset = (n) => { const d = new Date(); d.setDate(d.getDate() + n); return localISO(d); };
+
+// ---------- Reservas ----------
+// Un sitio reservado guarda `reservation` = { date, time, people, note, by, at }. Sigue en su lista
+// (normalmente Pendientes) y se muestra arriba, en «Reservados», hasta que se escribe la reseña.
+const resvStart = (rv) => {
+  const [y, m, d] = rv.date.split('-').map(Number);
+  const [hh, mm] = (rv.time || '00:00').split(':').map(Number);
+  return new Date(y, m - 1, d, hh || 0, mm || 0);
+};
+/** ¿Ya ha llegado la hora? (sin hora: a partir del día siguiente). Entonces toca la reseña. */
+const resvDone = (rv) => (rv.time ? Date.now() >= resvStart(rv).getTime() : rv.date < localISO());
+function resvWhen(rv, long = false) {
+  const rel = { [localISO()]: 'Hoy', [dayOffset(1)]: 'Mañana', [dayOffset(-1)]: 'Ayer' }[rv.date];
+  const day = rel || resvStart(rv).toLocaleDateString('es-ES', long
+    ? { weekday: 'long', day: 'numeric', month: 'long' }
+    : { weekday: 'short', day: 'numeric', month: 'short' });
+  return day + (rv.time ? ` · ${rv.time}` : '');
+}
+/** Categoría de reseña probable según la hora de la reserva. */
+function guessCategory(time) {
+  if (!time) return '';
+  const [h, m] = time.split(':').map(Number);
+  const t = h + (m || 0) / 60;
+  return t < 11.5 ? 'desayuno' : t < 13 ? 'brunch' : t < 17 ? 'comida' : t < 20 ? 'aperitivo' : 'cena';
+}
+const hasResv = (p) => !!p.reservation?.date;
 
 /** Reseñas de la más reciente a la más antigua. */
 const sortReviews = (list) => [...list].sort((a, b) => (b.visitDate || '').localeCompare(a.visitDate || '') || (b.createdAt || b.updatedAt || 0) - (a.createdAt || a.updatedAt || 0));
@@ -119,6 +150,9 @@ const state = {
   locating: false,
   roulette: { status: store.get('ms.roulette.status', 'pendientes'), filters: emptyFilters(), angle: 0, spinning: false, shown: [], winner: null, key: '' },
   wrapped: { period: '', stats: null },
+  activity: [],       // historial compartido (últimas entradas)
+  activityError: '',  // p. ej. permission-denied si las reglas de Firestore no incluyen «activity»
+  pendingOpen: null,  // id de sitio que abrir al arrancar (al tocar una notificación)
 };
 
 const me = () => ({ name: state.user?.name || '', email: state.user?.email || '' });
@@ -159,6 +193,7 @@ function setPhase(phase, info = '') {
   const app = phase === 'app';
   $('#tabs').hidden = !app;
   $('#btn-add').hidden = !app;
+  $('#btn-activity').hidden = !app;
   $('#view-gate').hidden = app;
   if (!app) {
     $('#view-list').hidden = true;
@@ -240,10 +275,13 @@ function startWatch() {
     if (state.phase !== 'app') {
       setPhase('app');
       loadMembers();
+      startActivity();
       flushShare();
+      if (state.pendingOpen) { showDetail(state.pendingOpen); state.pendingOpen = null; }
     } else if (!state.dragging) {
       refreshView();
     }
+    syncReminders();
   }, err => {
     console.error(err);
     if (err.code === 'permission-denied') setPhase('denied', `${err.code}: ${err.message}`);
@@ -295,10 +333,7 @@ function visiblePlaces() {
   const q = state.search[tab].trim().toLowerCase();
   let items = state.places.filter(p => p.status === tab);
 
-  if (q) {
-    items = items.filter(p => [p.name, p.cuisine, p.kind, p.city, p.area, p.address, p.description, (p.dishes || []).join(' '), p.review?.text, p.review?.highlights, p.notes]
-      .join(' ').toLowerCase().includes(q));
-  }
+  if (q) items = items.filter(p => matchesQuery(p, q));
   if (f.cuisine.size) items = items.filter(p => f.cuisine.has(p.cuisine || '—'));
   if (f.kind.size) items = items.filter(p => f.kind.has(p.kind || '—'));
   if (f.price.size) items = items.filter(p => f.price.has(String(p.price || 0)));
@@ -323,6 +358,18 @@ function visiblePlaces() {
   return items.sort(cmp);
 }
 
+function matchesQuery(p, q) {
+  return [p.name, p.cuisine, p.kind, p.city, p.area, p.address, p.description, (p.dishes || []).join(' '), p.review?.text, p.review?.highlights, p.notes, p.reservation?.note]
+    .join(' ').toLowerCase().includes(q);
+}
+
+/** Sitios reservados (de cualquier lista), del más próximo al más lejano. Se ven arriba de Pendientes. */
+function reservedPlaces() {
+  const q = state.search.pendientes.trim().toLowerCase();
+  return state.places.filter(p => hasResv(p) && (!q || matchesQuery(p, q)))
+    .sort((a, b) => resvStart(a.reservation) - resvStart(b.reservation));
+}
+
 function activeFilterCount(tab) {
   const f = state.filters[tab];
   return f.cuisine.size + f.kind.size + f.price.size + f.city.size + f.again.size + f.category.size + (f.minRating ? 1 : 0);
@@ -343,17 +390,24 @@ function renderList() {
   $('#filter-badge').textContent = n;
   renderFilters();
 
-  const items = visiblePlaces();
+  const reserved = tab === 'pendientes' ? reservedPlaces() : [];
+  const items = tab === 'pendientes' ? visiblePlaces().filter(p => !hasResv(p)) : visiblePlaces();
   const manual = state.sort[tab] === 'manual';
   const list = $('#list');
   const total = state.places.filter(p => p.status === tab).length;
+
+  const rbox = $('#reserved');
+  rbox.hidden = !reserved.length;
+  rbox.innerHTML = reserved.length
+    ? `<div class="filter-label">📅 Reservados</div><ul class="cards">${reserved.map(p => cardHtml(p, null, false)).join('')}</ul>`
+    : '';
 
   $('#drag-hint').hidden = !(manual && items.length > 1);
   list.innerHTML = items.map((p, i) => cardHtml(p, manual ? i + 1 : null, manual)).join('');
 
   const empty = $('#empty');
-  empty.hidden = items.length > 0;
-  if (!items.length) {
+  empty.hidden = items.length > 0 || reserved.length > 0;
+  if (!empty.hidden) {
     empty.innerHTML = total
       ? `<div class="big">🔎</div><p>Ningún sitio coincide con la búsqueda o los filtros.</p><button class="btn" type="button" data-action="clear-filters">Quitar filtros</button>`
       : tab === 'pendientes'
@@ -408,6 +462,9 @@ function cardHtml(p, rank, manual) {
         ${meta.map(m => `<span>${esc(m)}</span>`).join('<span aria-hidden="true">·</span>')}
         ${p.eventDate ? `<span>📅 ${esc(p.eventDate)}</span>` : ''}
       </div>
+      ${hasResv(p) ? (resvDone(p.reservation)
+        ? `<span class="resv-chip due">⭐ Falta la reseña · ${esc(resvWhen(p.reservation))}</span>`
+        : `<span class="resv-chip">📅 Reservado · ${esc(resvWhen(p.reservation))}</span>`) : ''}
     </div>
   </li>`;
 }
@@ -700,6 +757,7 @@ function renderRouletteResult() {
     <div class="row" style="justify-content:center;margin-top:12px">
       <button class="btn btn-primary" type="button" data-action="detail" data-id="${esc(p.id)}">Ver ficha</button>
       <a class="btn" href="${esc(mapsUrl(p))}" target="_blank" rel="noopener">📍 Cómo llegar</a>
+      <button class="btn" type="button" data-action="${hasResv(p) ? 'detail' : 'reserve'}" data-id="${esc(p.id)}">${hasResv(p) ? '📅 Ver reserva' : '📅 Hemos reservado'}</button>
       <button class="btn btn-ghost" type="button" data-action="roulette-spin">🔁 Otra vez</button>
     </div>`;
 }
@@ -739,6 +797,7 @@ function spinRoulette() {
     rot.style.transition = '';
     r.spinning = false;
     r.winner = win.id;
+    logActivity('roulette', win);
     if (state.tab === 'ruleta') {
       renderRoulette();
       $('#roulette-result').scrollIntoView({ behavior: fast ? 'auto' : 'smooth', block: 'nearest' });
@@ -784,6 +843,7 @@ async function shareWrapped() {
 // ---------- Hoja modal ----------
 const sheet = () => $('#sheet');
 function openSheet(html) {
+  sheet()._activity = false;
   $('#sheet-body').innerHTML = html;
   if (!sheet().open) sheet().showModal();
   $('#sheet .sheet-inner').scrollTop = 0;
@@ -1141,6 +1201,8 @@ async function importGmaps() {
     return;
   }
   gImport = null;
+  if (places.length === 1) logActivity('add', places[0]);
+  else logActivity('import', null, { count: places.length });
   closeSheet();
   if (location.hash !== '#pendientes') location.hash = '#pendientes'; else renderList();
   const noCoords = places.filter(p => !hasCoords(p)).length;
@@ -1254,6 +1316,7 @@ function submitPlace(form) {
   });
   p.platform = p.url ? detectPlatform(p.url) : '';
   savePlace(p);
+  if (!existing) logActivity('add', p);
   if (tried && !existing) {
     location.hash = '#probados';
     showReview(p.id);
@@ -1300,6 +1363,7 @@ async function showDetail(id) {
   openSheet(`
     ${p.thumbnail ? `<img class="detail-hero" src="${esc(p.thumbnail)}" alt="" referrerpolicy="no-referrer" onerror="this.remove()">` : ''}
     <h2>${esc(p.name || 'Sin nombre')}</h2>
+    ${hasResv(p) ? resvBoxHtml(p) : ''}
     ${p.description ? `<p>${esc(p.description)}</p>` : ''}
     <dl class="kv">${rows.map(([k, v, html]) => `<dt>${k}</dt><dd>${html ? v : esc(v)}</dd>`).join('')}</dl>
     ${p.dishes?.length ? `<div class="filter-label">Platos a probar</div><div class="tagline">${p.dishes.map(d => `<span class="tag">${esc(d)}</span>`).join('')}</div>` : ''}
@@ -1334,6 +1398,7 @@ async function showDetail(id) {
     <p class="edited-by">Añadido por ${esc(personName(p.createdBy))}${p.createdAt ? ' · ' + esc(fmtDate(p.createdAt)) : ''}</p>
     <div class="sheet-actions">
       <button class="btn btn-primary" type="button" data-action="review" data-id="${esc(p.id)}">${reviews.length ? '➕ Nueva reseña' : '⭐ Ya lo hemos probado'}</button>
+      ${hasResv(p) ? '' : `<button class="btn" type="button" data-action="reserve" data-id="${esc(p.id)}">📅 Reservado</button>`}
       <button class="btn" type="button" data-action="edit" data-id="${esc(p.id)}">Editar datos</button>
       ${p.status === 'probados' ? `<button class="btn btn-ghost" type="button" data-action="to-pending" data-id="${esc(p.id)}">Mover a pendientes</button>` : ''}
       <span class="spacer"></span>
@@ -1348,6 +1413,129 @@ async function showDetail(id) {
       if (g) g.innerHTML = (rv.photoIds || []).map(id => byId.get(id)).filter(Boolean).map(ph => photoImg(ph, 'Foto de la reseña')).join('');
     });
   }
+}
+
+// ---------- Reservas ----------
+function resvBoxHtml(p) {
+  const rv = p.reservation;
+  const done = resvDone(rv);
+  const id = esc(p.id);
+  return `<div class="resv-box ${done ? 'due' : ''}">
+    <div class="resv-title">📅 Reservado · ${esc(resvWhen(rv, true))}</div>
+    <div class="card-meta">
+      ${rv.people ? `<span>${rv.people} ${rv.people === 1 ? 'persona' : 'personas'}</span>` : ''}
+      ${rv.by ? `<span>Reservó ${esc(personName(rv.by))}</span>` : ''}
+    </div>
+    ${rv.note ? `<p class="review-text">${esc(rv.note)}</p>` : ''}
+    ${done ? `<p class="small" style="margin:6px 0 0">¿Qué tal fue? Al escribir la reseña, la fecha de la visita ya estará puesta.</p>` : ''}
+    <div class="row" style="margin-top:8px">
+      ${done ? `<button class="btn btn-sm btn-primary" type="button" data-action="review" data-id="${id}">⭐ Escribir reseña</button>` : ''}
+      <a class="btn btn-sm" href="${esc(gcalUrl(p))}" target="_blank" rel="noopener">📆 Google Calendar</a>
+      <button class="btn btn-sm" type="button" data-action="ics" data-id="${id}" title="Para el calendario del iPhone u Outlook">📥 Calendario (.ics)</button>
+      <button class="btn btn-sm btn-ghost" type="button" data-action="reserve" data-id="${id}">✏️ Cambiar</button>
+      <button class="btn btn-sm btn-ghost" type="button" data-action="unreserve" data-id="${id}">Anular</button>
+    </div>
+  </div>`;
+}
+
+function showReserve(id) {
+  const p = state.places.find(x => x.id === id);
+  if (!p) return;
+  const rv = p.reservation || {};
+  openSheet(`
+    <h2>📅 ${hasResv(p) ? 'Cambiar la reserva' : 'Hemos reservado'}: ${esc(p.name)}</h2>
+    <p class="muted small">El sitio queda arriba de Pendientes, en «Reservados», hasta que escribáis la reseña. Si tenéis las notificaciones activadas, os avisa ese día, un rato antes y después para la reseña.</p>
+    <form id="resv-form" data-id="${esc(p.id)}">
+      <div class="grid-2">
+        <label class="field">Día *<input type="date" name="date" required value="${esc(rv.date || localISO())}"></label>
+        <label class="field">Hora<input type="time" name="time" value="${esc(rv.time || '')}"></label>
+      </div>
+      <div class="grid-2">
+        <label class="field">Personas<input type="number" name="people" min="1" max="99" step="1" inputmode="numeric" value="${esc(rv.people ?? '')}"></label>
+        <label class="field">Notas<input name="note" value="${esc(rv.note || '')}" placeholder="A nombre de…, terraza…" autocomplete="off"></label>
+      </div>
+      <div class="sheet-actions">
+        <button class="btn btn-primary" type="submit">Guardar reserva</button>
+        <button class="btn btn-ghost" type="button" data-action="detail" data-id="${esc(p.id)}">Cancelar</button>
+      </div>
+    </form>`);
+}
+
+function submitReserve(form) {
+  const base = state.places.find(x => x.id === form.dataset.id);
+  if (!base) return;
+  const fd = new FormData(form);
+  const date = fd.get('date');
+  if (!date) { toast('Elige el día de la reserva'); return; }
+  const prev = base.reservation;
+  const reservation = {
+    date, time: fd.get('time') || '',
+    people: Number(fd.get('people')) || null,
+    note: fd.get('note').trim(),
+    by: prev?.by || me(), at: prev?.at || Date.now(),
+  };
+  savePlace({ ...base, reservation });
+  logActivity('reserve', base, { date, time: reservation.time, changed: !!prev });
+  refreshView();
+  showDetail(base.id);
+  toast(`Reserva guardada: ${resvWhen(reservation)}` + (notifOn() ? '' : '. Activa las notificaciones en Ajustes para que te la recuerde.'), 4000);
+}
+
+function cancelReserve(id) {
+  const base = state.places.find(x => x.id === id);
+  if (!base || !confirm(`¿Anular la reserva en «${base.name}»?`)) return;
+  const p = { ...base };
+  delete p.reservation;
+  savePlace(p);
+  refreshView();
+  showDetail(id);
+  toast('Reserva anulada');
+}
+
+const calStamp = (d, withTime) => `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}` + (withTime ? `T${pad(d.getHours())}${pad(d.getMinutes())}00` : '');
+/** Inicio y fin del evento de calendario: 2 horas, o el día entero si no hay hora. */
+function calRange(rv) {
+  const s = resvStart(rv);
+  const e = rv.time ? new Date(s.getTime() + 2 * 3600e3) : new Date(s.getFullYear(), s.getMonth(), s.getDate() + 1);
+  return [calStamp(s, !!rv.time), calStamp(e, !!rv.time)];
+}
+const calWhere = (p) => [p.name, p.address, p.area, p.city].filter(Boolean).join(', ');
+const calDetails = (p) => [p.reservation.people ? `${p.reservation.people} personas` : '', p.reservation.note, 'Reserva guardada en Mis Sitios'].filter(Boolean).join('\n');
+
+function gcalUrl(p) {
+  const [a, b] = calRange(p.reservation);
+  return 'https://calendar.google.com/calendar/render?action=TEMPLATE'
+    + '&text=' + encodeURIComponent('Reserva: ' + (p.name || ''))
+    + '&dates=' + a + '/' + b
+    + '&details=' + encodeURIComponent(calDetails(p))
+    + '&location=' + encodeURIComponent(calWhere(p));
+}
+
+/** Descarga la reserva como .ics, con un aviso 1 hora antes (o a las 10:00 si no hay hora). */
+function downloadIcs(id) {
+  const p = state.places.find(x => x.id === id);
+  if (!hasResv(p)) return;
+  const icsEsc = (t) => String(t).replace(/[\\;,]/g, c => '\\' + c).replace(/\n/g, '\\n');
+  const [a, b] = calRange(p.reservation);
+  const timed = !!p.reservation.time;
+  const lines = [
+    'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Mis Sitios//ES', 'BEGIN:VEVENT',
+    `UID:resv-${p.id}-${a}@mis-sitios`,
+    `DTSTAMP:${new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+/, '')}`,
+    timed ? `DTSTART:${a}` : `DTSTART;VALUE=DATE:${a}`,
+    timed ? `DTEND:${b}` : `DTEND;VALUE=DATE:${b}`,
+    `SUMMARY:${icsEsc('Reserva: ' + p.name)}`,
+    `LOCATION:${icsEsc(calWhere(p))}`,
+    `DESCRIPTION:${icsEsc(calDetails(p))}`,
+    'BEGIN:VALARM', `TRIGGER:${timed ? '-PT1H' : 'PT10H'}`, 'ACTION:DISPLAY', `DESCRIPTION:${icsEsc('Reserva en ' + p.name)}`, 'END:VALARM',
+    'END:VEVENT', 'END:VCALENDAR',
+  ];
+  const blob = new Blob([lines.join('\r\n') + '\r\n'], { type: 'text/calendar' });
+  const el = document.createElement('a');
+  el.href = URL.createObjectURL(blob);
+  el.download = `reserva-${(p.name || 'sitio').replace(/[^\p{L}\d]+/gu, '-')}.ics`;
+  el.click();
+  setTimeout(() => URL.revokeObjectURL(el.href), 5000);
 }
 
 // ---------- Visor ----------
@@ -1380,16 +1568,20 @@ async function showReview(id, rid = '') {
   const ids = new Set(r.photoIds || []);
   const existing = editing && ids.size ? (await loadPhotos(p)).filter(ph => ids.has(ph.id)) : [];
   reviewDraft = { placeId: id, reviewId: r.id || '', rating: r.rating || 0, photos: existing, removed: [] };
-  const today = new Date().toISOString().slice(0, 10);
+  const today = localISO();
   const used = new Set(p.reviews.map(x => x.category));
+  // Reseña nueva de un sitio reservado: la fecha (y la categoría probable) salen de la reserva
+  const resv = !editing && hasResv(p) ? p.reservation : null;
+  const cat = r.category || (resv ? guessCategory(resv.time) : '');
 
   openSheet(`
     <h2>${editing ? 'Reseña' : 'Nueva reseña'}: ${esc(p.name)}</h2>
     ${r.updatedBy ? `<p class="edited-by">Última edición: ${esc(personName(r.updatedBy))} · ${esc(fmtDate(r.updatedAt))}</p>` : ''}
+    ${resv ? `<p class="note">📅 Reserva de ${esc(resvWhen(resv, true).toLowerCase())}: la fecha ya está puesta. Al guardar, la reserva se da por hecha.</p>` : ''}
     <form id="review-form">
       <div class="field">Categoría *
         <div class="seg">
-          ${Object.entries(CATEGORIES).map(([k, [l, e]]) => `<input type="radio" id="cat-${k}" name="category" value="${k}" ${r.category === k ? 'checked' : ''}><label for="cat-${k}">${e} ${l}${!editing && used.has(k) ? ' ✓' : ''}</label>`).join('')}
+          ${Object.entries(CATEGORIES).map(([k, [l, e]]) => `<input type="radio" id="cat-${k}" name="category" value="${k}" ${cat === k ? 'checked' : ''}><label for="cat-${k}">${e} ${l}${!editing && used.has(k) ? ' ✓' : ''}</label>`).join('')}
         </div>
         ${!editing && used.size ? `<span class="help">✓ = ya tiene reseña de esa categoría (podéis añadir otra, p. ej. de otra visita).</span>` : ''}
       </div>
@@ -1399,7 +1591,7 @@ async function showReview(id, rid = '') {
         </div>
       </div>
       <div class="grid-2">
-        <label class="field">Fecha de la visita<input type="date" name="visitDate" value="${esc(r.visitDate || today)}"></label>
+        <label class="field">Fecha de la visita<input type="date" name="visitDate" value="${esc(r.visitDate || resv?.date || today)}"></label>
         <label class="field">Gasto por persona (€)<input type="number" name="spent" min="0" step="1" inputmode="numeric" value="${esc(r.spent ?? '')}"></label>
       </div>
       <div class="field">¿Volveríais?
@@ -1494,10 +1686,13 @@ async function submitReview(form) {
     updatedAt: Date.now(),
   };
   p.reviews = prev ? base.reviews.map(x => (x.id === prev.id ? review : x)) : [...base.reviews, review];
+  // La reseña de la visita reservada cierra la reserva (una reseña de una visita anterior no)
+  if (!prev && hasResv(p) && review.visitDate >= p.reservation.date) delete p.reservation;
   await setPhotosAndCover(p, base, draft.photos);
   const wasPending = p.status !== 'probados';
   if (wasPending) { p.status = 'probados'; p.order = nextOrder('probados'); }
   savePlace(p);
+  if (!prev) logActivity('review', p, { rating: review.rating, category: review.category });
   reviewDraft = null;
   newPhotos.forEach(ph => URL.revokeObjectURL(ph.url));
 
@@ -1639,6 +1834,209 @@ async function connectGoogle() {
   }
 }
 
+// ---------- Actividad y notificaciones ----------
+// Cada acción (añadir, reseñar, reservar, girar la ruleta) deja una entrada en `activity`. Los demás
+// dispositivos la reciben en tiempo real y la muestran en 🔔 y como notificación (si es de otra persona).
+// No hay servidor que envíe notificaciones push: con la app cerrada solo llegan los recordatorios de
+// reservas, y solo donde el navegador permite Periodic Background Sync (Chrome en Android, app instalada).
+const NOTIF_TYPES = [
+  ['add', '📍 Sitios nuevos'], ['review', '⭐ Reseñas'], ['roulette', '🎲 Ruleta'], ['reserve', '📅 Reservas que hace otra persona'],
+  ['remind', '⏰ Recordatorios de reservas (ese día, un rato antes y después para la reseña)'],
+];
+const notifSupported = () => 'Notification' in window;
+function notifPrefs() {
+  const all = Object.fromEntries(NOTIF_TYPES.map(([k]) => [k, true]));
+  try { return { ...all, ...JSON.parse(store.get('ms.notif.types', '{}')) }; } catch { return all; }
+}
+const notifOn = () => notifSupported() && Notification.permission === 'granted' && store.get('ms.notif.on') === '1';
+
+function logActivity(type, p, extra = {}) {
+  const a = { id: uid(), type, at: Date.now(), by: me(), placeId: p?.id || '', placeName: p?.name || '', ...extra };
+  // Si las reglas de Firestore aún no incluyen «activity», falla sin molestar: lo demás funciona igual
+  cloud.logActivity(a).catch(e => console.warn('No se pudo guardar la actividad', e));
+}
+
+function activityMsg(a) {
+  const who = personName(a.by);
+  const name = a.placeName || 'un sitio';
+  switch (a.type) {
+    case 'add': return { icon: '📍', title: 'Sitio nuevo', body: `${who} ha añadido ${name}` };
+    case 'import': return { icon: '📋', title: 'Sitios nuevos', body: `${who} ha importado ${a.count || 'varios'} sitios de Google Maps` };
+    case 'review': return { icon: '⭐', title: 'Nueva reseña', body: `${who} ha reseñado ${name}${a.rating ? ' ' + starsTxt(a.rating) : ''}${CATEGORIES[a.category] ? ` (${CATEGORIES[a.category][0].toLowerCase()})` : ''}` };
+    case 'roulette': return { icon: '🎲', title: 'Ruleta', body: `${who} ha girado la ruleta y ha tocado ${name}` };
+    case 'reserve': return { icon: '📅', title: a.changed ? 'Reserva cambiada' : 'Reserva', body: `${who} ha ${a.changed ? 'cambiado la reserva de' : 'reservado en'} ${name}${a.date ? ': ' + resvWhen(a).toLowerCase() : ''}` };
+    default: return { icon: '🔔', title: 'Mis Sitios', body: `${who}: ${name}` };
+  }
+}
+
+function timeAgo(t) {
+  const m = Math.round((Date.now() - t) / 60000);
+  if (m < 1) return 'ahora';
+  if (m < 60) return `hace ${m} min`;
+  const h = Math.round(m / 60);
+  if (h < 24) return `hace ${h} h`;
+  const d = Math.round(h / 24);
+  return d < 7 ? `hace ${d} ${d === 1 ? 'día' : 'días'}` : fmtDate(t);
+}
+
+/** Notificación del sistema (a través del service worker, como exige Android). */
+async function sysNotify({ title, body, tag, placeId }) {
+  if (!notifOn()) return false;
+  const opts = { body, tag, icon: 'icons/icon-192.png', badge: 'icons/icon-192.png', data: { open: placeId || '' } };
+  try {
+    const reg = await navigator.serviceWorker?.getRegistration();
+    if (reg) { await reg.showNotification(title, opts); return true; }
+  } catch { /* se prueba sin service worker */ }
+  try {
+    const n = new Notification(title, opts);
+    n.onclick = () => { window.focus(); if (placeId) showDetail(placeId); };
+    return true;
+  } catch { return false; }
+}
+
+let unwatchActivity = null;
+function startActivity() {
+  if (unwatchActivity) unwatchActivity();
+  if (!store.get('ms.activity.read')) store.set('ms.activity.read', String(Date.now()));
+  unwatchActivity = cloud.watchActivity(list => {
+    state.activity = list;
+    state.activityError = '';
+    notifyActivity(list);
+    paintActivityBadge();
+    if (sheet().open && sheet()._activity) renderActivitySheet();
+  }, err => {
+    console.warn(err);
+    state.activityError = err.code || err.message || 'error';
+    paintActivityBadge();
+  });
+}
+
+/** Avisa de lo que han hecho otras personas desde la última vez que este dispositivo miró. */
+function notifyActivity(list) {
+  const last = Number(store.get('ms.notif.last', '0'));
+  const newest = Math.max(0, ...list.map(a => a.at || 0));
+  if (!last) { store.set('ms.notif.last', String(newest || Date.now())); return; } // primera vez: no avisar de lo antiguo
+  if (newest <= last) return;
+  store.set('ms.notif.last', String(newest));
+  const prefs = notifPrefs();
+  const fresh = list.filter(a => a.at > last && a.by?.email !== myEmail() && prefs[a.type === 'import' ? 'add' : a.type]).reverse();
+  if (!fresh.length) return;
+  if (document.visibilityState === 'visible') {
+    const m = activityMsg(fresh[fresh.length - 1]);
+    toast(fresh.length === 1 ? `${m.icon} ${m.body}` : `🔔 ${fresh.length} novedades: míralas en la campana`, 4000);
+    return;
+  }
+  fresh.slice(-5).forEach(a => {
+    const m = activityMsg(a);
+    sysNotify({ title: `${m.icon} ${m.title}`, body: m.body, tag: 'act-' + a.id, placeId: a.placeId });
+  });
+}
+
+function paintActivityBadge() {
+  const read = Number(store.get('ms.activity.read', '0'));
+  const n = state.activity.filter(a => a.at > read && a.by?.email !== myEmail()).length;
+  const b = $('#activity-badge');
+  b.hidden = !n;
+  b.textContent = n > 9 ? '9+' : n;
+}
+
+function showActivity() {
+  store.set('ms.activity.read', String(Date.now()));
+  paintActivityBadge();
+  renderActivitySheet();
+}
+
+function renderActivitySheet() {
+  const upcoming = state.places.filter(hasResv).sort((a, b) => resvStart(a.reservation) - resvStart(b.reservation));
+  const list = state.activity;
+  openSheet(`
+    <h2>🔔 Actividad</h2>
+    ${upcoming.length ? `<div class="filter-label">Reservas</div>
+      <ul class="activity">${upcoming.map(p => `<li><button type="button" class="act" data-action="detail" data-id="${esc(p.id)}">
+        <span class="act-ico">${resvDone(p.reservation) ? '⭐' : '📅'}</span>
+        <span class="act-body"><span>${esc(p.name)}</span><span class="muted small">${esc(resvWhen(p.reservation, true))}${resvDone(p.reservation) ? ' · falta la reseña' : ''}</span></span>
+      </button></li>`).join('')}</ul>
+      <div class="filter-label" style="margin-top:14px">Últimos movimientos</div>` : ''}
+    ${state.activityError ? `<p class="note small">No se puede leer el historial (${esc(state.activityError)}). Si eres el propietario, vuelve a pegar <code>firestore.rules</code> en Firebase → Firestore Database → Reglas y pulsa <em>Publicar</em>: hay una sección nueva para la actividad.</p>` : ''}
+    ${list.length ? `<ul class="activity">${list.map(a => { const m = activityMsg(a); return `<li><button type="button" class="act" ${a.placeId ? `data-action="detail" data-id="${esc(a.placeId)}"` : ''}>
+        <span class="act-ico">${m.icon}</span>
+        <span class="act-body"><span>${esc(m.body)}</span><span class="muted small">${esc(timeAgo(a.at))}</span></span>
+      </button></li>`; }).join('')}</ul>` : (state.activityError ? '' : '<p class="muted">Aún no hay actividad. Aquí veréis lo que añade, reseña, reserva o sortea cada uno.</p>')}
+    ${notifOn() ? '' : `<p class="small muted">Para recibir avisos en este móvil, actívalos en <a href="#ajustes" data-close>⚙️ Ajustes → Notificaciones</a>.</p>`}`);
+  sheet()._activity = true;
+}
+
+// Recordatorios: la lista de reservas se copia a la caché para que el service worker la vea con la app cerrada
+let remindChain = Promise.resolve();
+let remindKey = '';
+function syncReminders() {
+  if (!self.MSRemind || !('caches' in window)) return;
+  const items = state.places.filter(hasResv).map(p => ({
+    id: p.id, name: p.name || 'Sitio', date: p.reservation.date, time: p.reservation.time || '', people: p.reservation.people || null,
+  }));
+  const on = notifOn() && notifPrefs().remind;
+  const key = JSON.stringify([items, on]);
+  if (key !== remindKey) {
+    remindKey = key;
+    remindChain = remindChain.then(() => self.MSRemind.setItems(items, on)).catch(() => {});
+  }
+  checkReminders();
+}
+function checkReminders() {
+  if (!self.MSRemind || !('caches' in window)) return;
+  remindChain = remindChain.then(() => self.MSRemind.check(n => sysNotify(n))).catch(() => {});
+}
+
+async function setPeriodicSync(on) {
+  try {
+    const reg = await navigator.serviceWorker?.getRegistration();
+    if (!reg?.periodicSync) return;
+    if (!on) { await reg.periodicSync.unregister('ms-reminders'); return; }
+    const st = await navigator.permissions.query({ name: 'periodic-background-sync' });
+    if (st.state === 'granted') await reg.periodicSync.register('ms-reminders', { minInterval: 3600e3 });
+  } catch { /* no disponible en este navegador */ }
+}
+
+function renderNotifPanel() {
+  const sup = notifSupported();
+  const perm = sup ? Notification.permission : '';
+  const on = notifOn();
+  const ios = /iphone|ipad/i.test(navigator.userAgent);
+  $('#notif-status').textContent = !sup
+    ? (ios ? 'En iPhone, las notificaciones solo funcionan con la app instalada: Compartir → «Añadir a pantalla de inicio», y ábrela desde el icono.' : 'Este navegador no permite notificaciones.')
+    : perm === 'denied' ? '🚫 Bloqueadas en este navegador. Permítelas en los ajustes del sitio (el candado junto a la dirección) y vuelve aquí.'
+      : on ? '✅ Activadas en este dispositivo.' : 'Desactivadas en este dispositivo.';
+  if (state.activityError) $('#notif-status').textContent += ' ⚠️ Los avisos de actividad necesitan las reglas nuevas de Firestore (ver README).';
+  const btn = $('#notif-enable');
+  btn.hidden = !sup || perm === 'denied';
+  btn.textContent = on ? 'Desactivar' : 'Activar notificaciones';
+  btn.classList.toggle('btn-primary', !on);
+  $('#notif-test').hidden = !on;
+  const prefs = notifPrefs();
+  $('#notif-types').innerHTML = NOTIF_TYPES.map(([k, l]) =>
+    `<label class="check"><input type="checkbox" data-notif-type="${k}" ${prefs[k] ? 'checked' : ''} ${on ? '' : 'disabled'}> ${l}</label>`).join('');
+}
+
+async function toggleNotifications() {
+  if (notifOn()) {
+    store.set('ms.notif.on', '0');
+    setPeriodicSync(false);
+    toast('Notificaciones desactivadas en este dispositivo');
+  } else {
+    let perm = Notification.permission;
+    if (perm !== 'granted') perm = await Notification.requestPermission();
+    if (perm === 'granted') {
+      store.set('ms.notif.on', '1');
+      setPeriodicSync(true);
+      sysNotify({ title: '🔔 Notificaciones activadas', body: 'Así os avisará Mis Sitios.', tag: 'test' });
+    } else {
+      toast('Sin permiso, no se pueden mostrar notificaciones.', 3500);
+    }
+  }
+  syncReminders();
+  renderNotifPanel();
+}
+
 // ---------- Ajustes ----------
 function renderSettings() {
   renderCounts();
@@ -1646,6 +2044,7 @@ function renderSettings() {
   $('#api-key').value = getApiKey();
   $('#api-model').value = getModel();
   renderMembers();
+  renderNotifPanel();
   renderGooglePanel();
   renderLegacy();
 }
@@ -1804,6 +2203,19 @@ function bind() {
     route();
   });
   $('#btn-add').addEventListener('click', () => showAdd());
+  $('#btn-activity').addEventListener('click', showActivity);
+  $('#notif-enable').addEventListener('click', toggleNotifications);
+  $('#notif-test').addEventListener('click', () => sysNotify({ title: '🔔 Prueba', body: 'Las notificaciones de Mis Sitios funcionan.', tag: 'test' }));
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible' || state.phase !== 'app') return;
+    checkReminders();
+    if (!state.dragging && !state.roulette.spinning) refreshView(); // «Hoy», «Mañana»… cambian con el día
+  });
+  setInterval(() => { if (state.phase === 'app') checkReminders(); }, 60e3);
+  // Al tocar una notificación con la app ya abierta, el service worker pide abrir la ficha
+  navigator.serviceWorker?.addEventListener('message', e => {
+    if (e.data?.open && state.phase === 'app') showDetail(e.data.open);
+  });
 
   $('#search').addEventListener('input', e => { state.search[state.tab] = e.target.value; renderList(); });
   $('#sort').addEventListener('change', e => {
@@ -1900,6 +2312,9 @@ function bind() {
         case 'review': showReview(id, a.dataset.rid || ''); break;
         case 'delete-review': deleteReview(id, a.dataset.rid); break;
         case 'detail': showDetail(id); break;
+        case 'reserve': showReserve(id); break;
+        case 'unreserve': cancelReserve(id); break;
+        case 'ics': downloadIcs(id); break;
         case 'to-pending': {
           const p = { ...state.places.find(x => x.id === id), status: 'pendientes' };
           p.order = nextOrder('pendientes');
@@ -1962,7 +2377,7 @@ function bind() {
     if (card && !e.target.closest('.drag')) showDetail(card.dataset.id);
   });
 
-  $('#list').addEventListener('keydown', e => {
+  $('#view-list').addEventListener('keydown', e => {
     const card = e.target.closest('.card');
     if (card && e.key === 'Enter') showDetail(card.dataset.id);
   });
@@ -1975,6 +2390,7 @@ function bind() {
     if (f.id === 'gmaps-form') readGmapsList(f);
     if (f.id === 'place-form') submitPlace(f);
     if (f.id === 'review-form') submitReview(f);
+    if (f.id === 'resv-form') submitReserve(f);
     if (f.id === 'setup-form') submitSetup(f);
     if (f.id === 'member-form') {
       const em = f.email.value.trim().toLowerCase();
@@ -1987,11 +2403,15 @@ function bind() {
   document.addEventListener('change', e => {
     if (e.target.id === 'photo-input' && e.target.files.length) { addReviewPhotos([...e.target.files]); e.target.value = ''; }
     if (e.target.id === 'import-file' && e.target.files[0]) { importData(e.target.files[0]); e.target.value = ''; }
+    if (e.target.dataset.notifType) {
+      store.set('ms.notif.types', JSON.stringify({ ...notifPrefs(), [e.target.dataset.notifType]: e.target.checked }));
+      syncReminders();
+    }
     if (e.target.dataset.gm !== undefined && gImport) { gImport.items[Number(e.target.dataset.gm)].checked = e.target.checked; paintGmapsFoot(); }
   });
 
   [$('#sheet'), $('#lightbox')].forEach(d => d.addEventListener('click', e => { if (e.target === d) d.close(); }));
-  $('#sheet').addEventListener('close', () => { gImport = null; }); // cerrar la hoja detiene la búsqueda en OpenStreetMap
+  $('#sheet').addEventListener('close', () => { gImport = null; sheet()._activity = false; }); // cerrar la hoja detiene la búsqueda en OpenStreetMap
 
   $('#save-settings').addEventListener('click', () => {
     store.set('ms.apiKey', $('#api-key').value.trim());
@@ -2053,6 +2473,15 @@ function captureShareTarget() {
   state.pendingShare = { url, text: text.replace(url, '').trim() };
   history.replaceState(null, '', location.pathname + (location.hash || '#pendientes'));
 }
+// Notificación tocada con la app cerrada: ?open=<id de sitio>
+function captureOpen() {
+  const q = new URLSearchParams(location.search);
+  if (!q.has('open')) return;
+  state.pendingOpen = q.get('open');
+  q.delete('open');
+  history.replaceState(null, '', location.pathname + (q.toString() ? '?' + q : '') + (location.hash || '#pendientes'));
+}
+
 function flushShare() {
   if (!state.pendingShare) return;
   const { url, text } = state.pendingShare;
@@ -2063,6 +2492,7 @@ function flushShare() {
 async function init() {
   bind();
   handleJoinLink();
+  captureOpen();
   captureShareTarget();
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 
@@ -2079,6 +2509,8 @@ async function init() {
   cloud.onAuth(user => {
     if (!user) {
       if (unwatch) { unwatch(); unwatch = null; }
+      if (unwatchActivity) { unwatchActivity(); unwatchActivity = null; }
+      state.activity = [];
       state.user = null;
       state.places = [];
       setPhase('login');
@@ -2088,6 +2520,7 @@ async function init() {
     startWatch();
   });
   gp.preload(); // así la ventana de Google puede abrirse justo al pulsar "Guardar reseña"
+  if (notifOn()) setPeriodicSync(true);
 }
 
 init();
