@@ -4,7 +4,7 @@
 // si no, se podía mezclar un index.html nuevo con un app.js viejo.
 importScripts('js/remind-core.js'); // recordatorios de reservas (self.MSRemind)
 
-const CACHE = 'mis-sitios-v11';
+const CACHE = 'mis-sitios-v12';
 const SHELL = ['./', 'index.html', 'css/styles.css', 'js/app.js', 'js/db.js', 'js/extract.js', 'js/gphotos.js', 'js/cloud.js', 'js/osm.js', 'js/gmaps.js', 'js/remind-core.js', 'manifest.webmanifest', 'icons/icon.svg'];
 
 self.addEventListener('install', e => {

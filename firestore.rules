@@ -35,6 +35,15 @@ service cloud.firestore {
       }
     }
 
+    // Cola de fotos originales: los miembros las dejan aquí y el propietario las sube a su álbum de Google Fotos
+    match /uploadQueue/{photoId} {
+      allow read, write: if isMember();
+
+      match /parts/{part} {
+        allow read, write: if isMember();
+      }
+    }
+
     // Historial de actividad (notificaciones): lo leen y escriben los miembros
     match /activity/{activityId} {
       allow read, write: if isMember();

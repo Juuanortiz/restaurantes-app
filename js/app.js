@@ -151,10 +151,14 @@ const state = {
   activity: [],       // historial compartido (últimas entradas)
   activityError: '',  // p. ej. permission-denied si las reglas de Firestore no incluyen «activity»
   pendingOpen: null,  // id de sitio que abrir al arrancar (al tocar una notificación)
+  queue: [],          // fotos de otras personas esperando a que el propietario las suba a su álbum
 };
 
 const me = () => ({ name: state.user?.name || '', email: state.user?.email || '' });
 const myEmail = () => state.user?.email || '';
+// El álbum compartido es el «Mis Sitios» del propietario: solo su móvil sube a Google Fotos; los demás usan la cola
+const albumOwner = () => (state.members?.owner || '').toLowerCase();
+const amAlbumOwner = () => !albumOwner() || albumOwner() === myEmail();
 const personName = (who) => (who?.name || (who?.email || '').split('@')[0] || 'alguien');
 
 const SORTS = {
@@ -296,7 +300,8 @@ function refreshView() {
 
 async function loadMembers() {
   try { state.members = await cloud.getMembers(); } catch { state.members = null; }
-  if (state.tab === 'ajustes') renderMembers();
+  startQueue();
+  if (state.tab === 'ajustes') { renderMembers(); renderGooglePanel(); }
 }
 
 // ---------- Navegación ----------
@@ -1665,7 +1670,8 @@ async function showReview(id, rid = '') {
           <input id="photo-input" type="file" accept="image/*" multiple hidden>
         </div>
         <div class="gallery" id="review-gallery"></div>
-        ${gp.enabled() ? '' : `<span class="help">Sin Google Fotos conectado solo se guarda la versión reducida de las fotos (Ajustes).</span>`}
+        ${!amAlbumOwner() ? `<span class="help">Las fotos originales se suben al álbum compartido desde el móvil de ${esc(albumOwner().split('@')[0])}.</span>`
+          : gp.enabled() ? '' : `<span class="help">Sin Google Fotos conectado solo se guarda la versión reducida de las fotos (Ajustes).</span>`}
       </div>
       <div class="sheet-actions">
         <button class="btn btn-primary" type="submit">Guardar reseña</button>
@@ -1707,7 +1713,8 @@ async function submitReview(form) {
   const newPhotos = draft.photos.filter(x => x.isNew);
   const myRemoved = draft.removed.filter(x => x.gid && x.gOwner === myEmail());
   // Pedir el token ANTES de cualquier await para que el navegador no bloquee la ventana de Google.
-  const useGoogle = gp.enabled() && (newPhotos.length || myRemoved.length);
+  const viaQueue = !amAlbumOwner(); // no soy el propietario: el original va a la cola para su álbum
+  const useGoogle = !viaQueue && gp.enabled() && (newPhotos.length || myRemoved.length);
   const tokenReady = useGoogle && !gp.hasToken() ? gp.requestToken('').catch(e => e) : Promise.resolve();
 
   const base = state.places.find(x => x.id === draft.placeId);
@@ -1719,11 +1726,13 @@ async function submitReview(form) {
 
   for (const ph of newPhotos) {
     cloud.savePhoto(p.id, { id: ph.id, thumb: ph.thumb, gid: '', gOwner: '', by: me(), createdAt: Date.now() }).catch(onWriteError);
-    if (gp.enabled()) await db.put('uploads', { id: ph.id, placeId: p.id, blob: ph.blob });
+    if (viaQueue) cloud.enqueueUpload({ id: ph.id, placeId: p.id, by: me(), createdAt: Date.now() }, ph.blob).catch(onWriteError);
+    else if (gp.enabled()) await db.put('uploads', { id: ph.id, placeId: p.id, blob: ph.blob });
   }
   for (const ph of draft.removed) {
     cloud.deletePhoto(p.id, ph.id).catch(onWriteError);
     db.del('uploads', ph.id).catch(() => {});
+    if (!ph.gid && !ph.isNew) cloud.dequeue(ph.id).catch(() => {});
   }
   const prev = base.reviews.find(x => x.id === draft.reviewId);
   const review = {
@@ -1753,6 +1762,7 @@ async function submitReview(form) {
   newPhotos.forEach(ph => URL.revokeObjectURL(ph.url));
 
   const msgs = wasPending ? ['¡Movido a Probados!'] : [];
+  if (viaQueue && newPhotos.length) msgs.push(`Los originales se subirán al álbum compartido cuando ${albumOwner().split('@')[0]} abra la app.`);
   if (useGoogle) {
     btn.textContent = 'Subiendo fotos…';
     const tokErr = await tokenReady;
@@ -1762,6 +1772,7 @@ async function submitReview(form) {
       try {
         if (myRemoved.length) await gp.removeFromAlbum(myRemoved.map(x => x.gid)).catch(() => {});
         const n = await uploadPending(newPhotos.map(x => x.id));
+        processQueue().catch(console.error); // de paso, las fotos que hayan dejado los demás
         if (n < newPhotos.length) msgs.push(`Subidas ${n} de ${newPhotos.length} fotos a Google Fotos; el resto queda pendiente (Ajustes).`);
         else if (n) msgs.push(`${n} ${n === 1 ? 'foto subida' : 'fotos subidas'} a Google Fotos.`);
       } catch (e) {
@@ -1800,6 +1811,7 @@ async function deleteReview(id, rid) {
   for (const phId of ids) {
     cloud.deletePhoto(id, phId).catch(onWriteError);
     db.del('uploads', phId).catch(() => {});
+    if (!photos.find(ph => ph.id === phId)?.gid) cloud.dequeue(phId).catch(() => {});
   }
   const mine = photos.filter(ph => ph.gid && ph.gOwner === myEmail()).map(ph => ph.gid);
   if (mine.length && gp.enabled() && gp.hasToken()) gp.removeFromAlbum(mine).catch(() => {});
@@ -1818,6 +1830,81 @@ function photoDescription(place) {
     .filter(Boolean).join(' · ');
 }
 
+function photoFileName(place, id, blob) {
+  const ext = ((blob.type || 'image/jpeg').split('/')[1] || 'jpg').replace('jpeg', 'jpg');
+  return `${(place.name || 'foto').replace(/[^\p{L}\d]+/gu, '-')}-${id.slice(0, 6)}.${ext}`;
+}
+
+// ---- Cola para el álbum compartido ----
+// Google Fotos no deja que una app suba fotos al álbum de otra cuenta. Quien no es el propietario deja el
+// original en Firestore (uploadQueue) y el móvil del propietario lo sube a su «Mis Sitios» (el álbum compartido)
+// y lo borra de la cola. Así todas las fotos acaban en el mismo álbum.
+let unwatchQueue = null;
+let queueBusy = false;
+let queueNoticeShown = false;
+
+function stopQueue() {
+  if (unwatchQueue) { unwatchQueue(); unwatchQueue = null; }
+  state.queue = [];
+}
+
+function startQueue() {
+  stopQueue();
+  if (!state.user) return;
+  if (!amAlbumOwner()) { localUploadsToQueue().catch(console.error); return; }
+  unwatchQueue = cloud.watchQueue(list => {
+    state.queue = list;
+    if (state.tab === 'ajustes') renderGooglePanel();
+    if (!list.length) return;
+    if (gp.enabled() && gp.hasToken()) processQueue().catch(console.error);
+    else if (!queueNoticeShown) {
+      queueNoticeShown = true;
+      toast(`Hay ${list.length} ${list.length === 1 ? 'foto' : 'fotos'} de otras personas para el álbum compartido. Súbelas en Ajustes → Fotos en Google Fotos.`, 5000);
+    }
+  }, err => console.warn('Cola de fotos:', err));
+}
+
+/** Quien no es el propietario: las fotos que tuviera pendientes para su propio Google Fotos pasan a la cola. */
+async function localUploadsToQueue() {
+  for (const rec of await db.all('uploads')) {
+    if (!state.places.some(p => p.id === rec.placeId)) { await db.del('uploads', rec.id); continue; }
+    await cloud.enqueueUpload({ id: rec.id, placeId: rec.placeId, by: me(), createdAt: Date.now() }, rec.blob);
+    await db.del('uploads', rec.id);
+  }
+}
+
+/** Propietario con sesión en Google Fotos: sube a su álbum las fotos de la cola. Devuelve cuántas subió. */
+async function processQueue() {
+  if (queueBusy || !amAlbumOwner() || !gp.enabled() || !gp.hasToken()) return 0;
+  queueBusy = true;
+  let n = 0;
+  try {
+    for (const e of [...state.queue]) {
+      const place = state.places.find(p => p.id === e.placeId);
+      if (!place) { await cloud.dequeue(e.id); continue; } // el sitio ya no existe
+      if (!place.photoIds?.includes(e.id)) {
+        // La reseña puede no haber llegado aún; si pasa un día, la foto se quitó y se descarta
+        if (Date.now() - (e.createdAt || 0) > 86_400_000) await cloud.dequeue(e.id);
+        continue;
+      }
+      try {
+        const blob = await cloud.queuedBlob(e);
+        const [gid] = await gp.upload([{ blob, fileName: photoFileName(place, e.id, blob), description: photoDescription(place) }]);
+        if (!gid) continue;
+        await cloud.updatePhoto(e.placeId, e.id, { gid, gOwner: myEmail() });
+        await cloud.dequeue(e.id);
+        n++;
+      } catch (err) {
+        if (err?.name === 'NeedsAuthError') throw err;
+        console.error('No se pudo subir la foto de la cola', e.id, err);
+      }
+    }
+  } finally {
+    queueBusy = false;
+  }
+  return n;
+}
+
 /** Sube a Google Fotos las fotos pendientes de este dispositivo (todas o las indicadas). Devuelve cuántas subió. */
 async function uploadPending(onlyIds = null) {
   let recs = await db.all('uploads');
@@ -1828,8 +1915,7 @@ async function uploadPending(onlyIds = null) {
   if (!recs.length) return 0;
   const items = recs.map(rec => {
     const place = state.places.find(p => p.id === rec.placeId);
-    const ext = ((rec.blob.type || 'image/jpeg').split('/')[1] || 'jpg').replace('jpeg', 'jpg');
-    return { blob: rec.blob, fileName: `${(place.name || 'foto').replace(/[^\p{L}\d]+/gu, '-')}-${rec.id.slice(0, 6)}.${ext}`, description: photoDescription(place) };
+    return { blob: rec.blob, fileName: photoFileName(place, rec.id, rec.blob), description: photoDescription(place) };
   });
   const ids = await gp.upload(items);
   let n = 0;
@@ -1846,8 +1932,8 @@ async function uploadPending(onlyIds = null) {
 async function syncPending() {
   try {
     if (!gp.hasToken()) await gp.requestToken('');
-    const total = (await db.all('uploads')).length;
-    const n = await uploadPending();
+    const total = (await db.all('uploads')).length + state.queue.length;
+    const n = await uploadPending() + await processQueue();
     toast(n === total ? `${n} fotos subidas a Google Fotos` : `Subidas ${n} de ${total} fotos. Vuelve a intentarlo con las demás.`);
   } catch (e) {
     toast('No se pudieron subir: ' + e.message, 4000);
@@ -1860,11 +1946,25 @@ async function renderGooglePanel() {
   if (document.activeElement !== clientInput) clientInput.value = gp.clientId();
   const enabled = gp.enabled();
   const album = gp.album();
-  const pendingCount = (await db.all('uploads')).length;
+  if (!amAlbumOwner()) {
+    // Los demás no necesitan Google Fotos: sus originales van a la cola y los sube el propietario
+    $('#gp-status').textContent = `Tus fotos originales se envían a ${albumOwner()}, y su móvil las sube al álbum compartido. No hace falta que conectes nada.`;
+    $('#gp-connect').hidden = true;
+    $('#gp-sync').hidden = true;
+    $('#gp-album').hidden = true;
+    $('#gp-disconnect').hidden = !enabled;
+    return;
+  }
+  const local = (await db.all('uploads')).length;
+  const queued = state.queue.length;
+  const pendingCount = local + queued;
   const status = !gp.clientId() ? 'Sin configurar.'
     : !enabled ? 'No conectado. Solo se guardan las miniaturas en la lista.'
       : gp.hasToken() ? '✅ Conectado.' : '✅ Activado. Al subir fotos puede pedirte iniciar sesión de nuevo.';
-  $('#gp-status').textContent = status + (pendingCount ? ` ${pendingCount} ${pendingCount === 1 ? 'foto pendiente' : 'fotos pendientes'} de subir.` : '');
+  $('#gp-status').textContent = status
+    + (local ? ` ${local} ${local === 1 ? 'foto tuya pendiente' : 'fotos tuyas pendientes'} de subir.` : '')
+    + (queued ? ` ${queued} ${queued === 1 ? 'foto de otra persona espera' : 'fotos de otras personas esperan'} a que las subas a tu álbum.` : '')
+    + (enabled ? ' Comparte este álbum («Abrir mi álbum») para que sea el álbum común.' : '');
   $('#gp-connect').hidden = enabled;
   $('#gp-disconnect').hidden = !enabled;
   $('#gp-sync').hidden = !enabled || !pendingCount;
@@ -1880,7 +1980,7 @@ async function connectGoogle() {
   btn.disabled = true;
   try {
     await gp.connect();
-    const n = await uploadPending();
+    const n = await uploadPending() + await processQueue();
     toast(n ? `Conectado. ${n} fotos subidas al álbum «Mis Sitios».` : 'Google Fotos conectado. Álbum «Mis Sitios» listo.', 4000);
   } catch (e) {
     toast('No se pudo conectar: ' + e.message, 5000);
@@ -2376,7 +2476,10 @@ function bind() {
           state.places = state.places.filter(x => x.id !== id);
           closeSheet(); renderList(); toast('Eliminado');
           cloud.deletePlace(id).then(photos => {
-            photos.forEach(ph => db.del('uploads', ph.id).catch(() => {}));
+            photos.forEach(ph => {
+              db.del('uploads', ph.id).catch(() => {});
+              if (!ph.gid) cloud.dequeue(ph.id).catch(() => {});
+            });
             const mine = photos.filter(ph => ph.gid && ph.gOwner === myEmail()).map(ph => ph.gid);
             if (mine.length && gp.enabled() && gp.hasToken()) gp.removeFromAlbum(mine).catch(() => {});
           }).catch(onWriteError);
@@ -2558,6 +2661,7 @@ async function init() {
     if (!user) {
       if (unwatch) { unwatch(); unwatch = null; }
       if (unwatchActivity) { unwatchActivity(); unwatchActivity = null; }
+      stopQueue();
       state.activity = [];
       state.user = null;
       state.places = [];

@@ -63,11 +63,12 @@ Sin Google Fotos, la lista guarda una versión reducida de cada foto (800 px), q
 5. En la app, ve a **Ajustes → Fotos en Google Fotos**, pega el ID y pulsa **Conectar**. Google avisará de que «la app no está verificada». Es normal, porque es vuestra propia app: pulsa *Continuar* y marca **todos** los permisos. El ID se incluye en los enlaces de invitación que copies después.
 
 **Cómo quedan las fotos:**
-- Cada persona sube sus originales a **su propio** álbum «Mis Sitios». Google no deja que una app suba fotos al álbum de otra cuenta.
-- Para tener un álbum común, el propietario lo comparte desde Google Fotos (*Compartir*, con colaboración activada) y pega el enlace en **Ajustes → Lista compartida → Enlace del álbum compartido**. Ese enlace aparece en todas las reseñas con fotos.
-- Las fotos que cada persona sube se ven en grande en su propio móvil. Las de la otra persona se ven en tamaño reducido; los originales están en el álbum.
+- Todas las fotos originales acaban en el álbum «Mis Sitios» **del propietario** de la lista. Solo el propietario necesita conectar Google Fotos.
+- Google no deja que una app suba fotos al álbum de otra cuenta. Por eso, las fotos de las demás personas esperan en una cola de Firestore (`uploadQueue`) y el móvil del propietario las sube a su álbum cuando abre la app con Google Fotos conectado. Si no hay sesión de Google, la app lo avisa y se suben con *Ajustes → Subir fotos pendientes*. Al subirse, salen de la cola.
+- Para que el álbum sea común, el propietario pulsa **Ajustes → Abrir mi álbum**, lo comparte desde Google Fotos (*Compartir*, con colaboración activada) y pega el enlace en **Ajustes → Lista compartida → Enlace del álbum compartido**. Ese enlace aparece en todas las reseñas con fotos. Compartid ese álbum y no otro creado a mano: la app no puede subir a álbumes que no ha creado ella.
+- El propietario ve todas las fotos en grande. Las demás personas las ven en tamaño reducido; los originales están en el álbum.
 - La app **solo ve las fotos que ella misma ha subido**. Las que añadáis a mano en Google Fotos no aparecen en la app.
-- Si quitas una foto o borras un sitio, la foto sale del álbum, pero **sigue en tu biblioteca** de Google Fotos (la API no permite borrarla).
+- Si el propietario quita una foto o borra un sitio, la foto sale del álbum, pero **sigue en tu biblioteca** de Google Fotos (la API no permite borrarla).
 - Sin conexión, las fotos quedan **pendientes** en el móvil y se suben con *Ajustes → Subir fotos pendientes*.
 
 ## Notificaciones: qué llega y cuándo
