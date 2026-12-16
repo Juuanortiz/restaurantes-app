@@ -29,6 +29,7 @@
     <a href="#probados" class="tab" data-tab="probados" role="tab">Probados <span class="count" id="count-probados">0</span></a>
     <a href="#mapa" class="tab" data-tab="mapa" role="tab" aria-label="Mapa">🗺️<span class="tab-label"> Mapa</span></a>
     <a href="#ruleta" class="tab" data-tab="ruleta" role="tab" aria-label="Ruleta">🎲<span class="tab-label"> Ruleta</span></a>
+    <a href="#planes" class="tab" data-tab="planes" role="tab" aria-label="Planes">📋<span class="tab-label"> Planes</span> <span class="count" id="count-planes">0</span></a>
     <a href="#ajustes" class="tab" data-tab="ajustes" role="tab" aria-label="Ajustes">⚙️</a>
   </nav>
 
@@ -74,6 +75,17 @@
       </div>
       <p class="hint center" id="roulette-hint"></p>
       <div id="roulette-result" class="roulette-result" aria-live="polite" hidden></div>
+    </section>
+
+    <!-- Planes -->
+    <section id="view-plans" hidden>
+      <div class="toolbar plans-toolbar">
+        <input type="search" id="plan-search" placeholder="Buscar planes…" autocomplete="off" />
+        <button class="btn btn-primary" type="button" data-action="plan-new">+ Nuevo plan</button>
+      </div>
+      <p class="note small" id="plans-error" hidden></p>
+      <ul id="plan-list" class="cards"></ul>
+      <div id="plans-empty" class="empty" hidden></div>
     </section>
 
     <!-- Ajustes -->

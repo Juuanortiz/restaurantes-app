@@ -44,6 +44,15 @@ service cloud.firestore {
       }
     }
 
+    // Planes (salidas, escapadas…): los leen y escriben los miembros
+    match /plans/{planId} {
+      allow read, write: if isMember();
+
+      match /photos/{photoId} {
+        allow read, write: if isMember();
+      }
+    }
+
     // Historial de actividad (notificaciones): lo leen y escriben los miembros
     match /activity/{activityId} {
       allow read, write: if isMember();

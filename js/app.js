@@ -152,6 +152,10 @@ const state = {
   activityError: '',  // p. ej. permission-denied si las reglas de Firestore no incluyen «activity»
   pendingOpen: null,  // id de sitio que abrir al arrancar (al tocar una notificación)
   queue: [],          // fotos de otras personas esperando a que el propietario las suba a su álbum
+  plans: [],          // planes compartidos (colección «plans»)
+  plansError: '',     // p. ej. permission-denied si las reglas de Firestore no incluyen «plans»
+  plansLoaded: false, // hasta que llegan, no se sabe si una foto pendiente de un plan sigue existiendo
+  planSearch: '',
 };
 
 const me = () => ({ name: state.user?.name || '', email: state.user?.email || '' });
@@ -202,6 +206,7 @@ function setPhase(phase, info = '') {
     $('#view-settings').hidden = true;
     $('#view-map').hidden = true;
     $('#view-roulette').hidden = true;
+    $('#view-plans').hidden = true;
     renderGate(info);
   } else {
     route();
@@ -277,6 +282,7 @@ function startWatch() {
       setPhase('app');
       loadMembers();
       startActivity();
+      startPlans();
       flushShare();
       if (state.pendingOpen) { showDetail(state.pendingOpen); state.pendingOpen = null; }
     } else if (!state.dragging) {
@@ -295,6 +301,7 @@ function refreshView() {
   if (state.tab === 'ajustes') renderCounts();
   else if (state.tab === 'mapa') renderMap();
   else if (state.tab === 'ruleta') renderRoulette();
+  else if (state.tab === 'planes') renderPlans();
   else renderList();
 }
 
@@ -308,22 +315,25 @@ async function loadMembers() {
 function route() {
   if (state.phase !== 'app') return;
   const h = (location.hash || '#pendientes').slice(1);
-  state.tab = ['pendientes', 'probados', 'mapa', 'ruleta', 'ajustes'].includes(h) ? h : 'pendientes';
+  state.tab = ['pendientes', 'probados', 'mapa', 'ruleta', 'planes', 'ajustes'].includes(h) ? h : 'pendientes';
   $$('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === state.tab));
   $('#view-list').hidden = !['pendientes', 'probados'].includes(state.tab);
   $('#view-settings').hidden = state.tab !== 'ajustes';
   $('#view-map').hidden = state.tab !== 'mapa';
   $('#view-roulette').hidden = state.tab !== 'ruleta';
+  $('#view-plans').hidden = state.tab !== 'planes';
   if (state.tab !== 'mapa') stopGeo();
   if (state.tab === 'ajustes') renderSettings();
   else if (state.tab === 'mapa') renderMap();
   else if (state.tab === 'ruleta') renderRoulette();
+  else if (state.tab === 'planes') renderPlans();
   else renderList();
 }
 
 function renderCounts() {
   $('#count-pendientes').textContent = state.places.filter(p => p.status === 'pendientes').length;
   $('#count-probados').textContent = state.places.filter(p => p.status === 'probados').length;
+  $('#count-planes').textContent = state.plans.length;
 }
 
 // ---------- Lista ----------
@@ -901,6 +911,426 @@ function spinRoulette() {
   }, ms + 50);
 }
 
+// ---------- Planes ----------
+// Un plan es una lista de actividades del mismo tipo («Senderismo», «Ruta de tapas», «Cine»…) y guarda
+// cada día que se ha hecho (o que se va a hacer). Colección «plans»:
+//   { id, title, emoji, description, links: [...], notes, cover, createdAt, createdBy, updatedAt, updatedBy,
+//     entries: [{ id, date, time, place, rating, notes, placeIds: [...], photoIds: [...], by, at, updatedBy, updatedAt }] }
+// Las fotos de los días van en plans/{planId}/photos, como las de las reseñas; `cover` es la miniatura de la tarjeta.
+// `place` es texto libre (p. ej. «Peñalara»); `placeIds` enlaza, si se quiere, con sitios de la lista.
+const PLAN_EMOJIS = ['📋', '🥾', '🏔️', '🚴', '🏊', '🏖️', '✈️', '🍽️', '🍻', '🍷', '☕', '🎉', '🎂', '💑', '🎭', '🎬', '🎶', '🎳', '🛍️', '🚶', '🧘', '⚽', '🎮', '📚'];
+const entryFuture = (e) => e.date > localISO() || (e.date === localISO() && !!e.time && Date.now() < resvStart(e).getTime());
+const entryWhen = (e, long = false) => resvWhen({ date: e.date, time: e.time || '' }, long);
+const entryKey = (e) => `${e.date} ${e.time || ''}`;
+const entryPlaces = (e) => (e.placeIds || []).map(id => state.places.find(p => p.id === id)).filter(Boolean);
+/** Días hechos (del más reciente al más antiguo) y próximos (del más cercano al más lejano). */
+function planStats(pl) {
+  const done = pl.entries.filter(e => !entryFuture(e)).sort((a, b) => entryKey(b).localeCompare(entryKey(a)));
+  const next = pl.entries.filter(entryFuture).sort((a, b) => entryKey(a).localeCompare(entryKey(b)));
+  return { done, next, last: done[0] || null, upcoming: next[0] || null };
+}
+const plansWith = (placeId) => state.plans.filter(pl => pl.entries.some(e => (e.placeIds || []).includes(placeId)));
+const timesTxt = (n) => (n === 1 ? '1 vez' : `${n} veces`);
+
+function normalizePlan(pl) {
+  if (!Array.isArray(pl.entries)) {
+    // Primera versión de los planes: un plan con una sola fecha y sus sitios. Se convierte en un día.
+    pl.entries = (pl.date || pl.placeIds?.length)
+      ? [{ id: 'e-' + pl.id, date: pl.date || localISO(new Date(pl.createdAt || Date.now())), time: pl.time || '', place: '', rating: 0, notes: '', placeIds: pl.placeIds || [], by: pl.createdBy, at: pl.createdAt }]
+      : [];
+  }
+  for (const k of ['date', 'time', 'placeIds', 'status', 'doneAt']) delete pl[k];
+  return pl;
+}
+
+let unwatchPlans = null;
+function startPlans() {
+  if (unwatchPlans) unwatchPlans();
+  unwatchPlans = cloud.watchPlans(list => {
+    state.plans = list.map(normalizePlan);
+    state.plansError = '';
+    if (!state.plansLoaded) {
+      state.plansLoaded = true;
+      // Fotos de planes que esperaban a saber si su plan sigue existiendo
+      if (!amAlbumOwner()) localUploadsToQueue().catch(console.error);
+      else processQueue().catch(console.error);
+    }
+    renderCounts();
+    if (state.tab === 'planes') renderPlans();
+  }, err => {
+    console.warn(err);
+    state.plansError = err.code || err.message || 'error';
+    if (state.tab === 'planes') renderPlans();
+  });
+}
+function stopPlans() {
+  if (unwatchPlans) { unwatchPlans(); unwatchPlans = null; }
+  state.plans = [];
+  state.plansLoaded = false;
+}
+
+function savePlan(pl) {
+  normalizePlan(pl);
+  pl.updatedAt = Date.now();
+  pl.updatedBy = me();
+  const i = state.plans.findIndex(x => x.id === pl.id);
+  if (i >= 0) state.plans[i] = pl; else state.plans.push(pl);
+  cloud.savePlan(pl).catch(onWriteError);
+  if (state.tab === 'planes') renderPlans(); else renderCounts();
+}
+
+async function loadPlanPhotos(pl) {
+  const ids = new Set(pl.entries.flatMap(e => e.photoIds || []));
+  if (!ids.size) return [];
+  try { return (await cloud.photos(pl.id, 'plans')).filter(ph => ids.has(ph.id)); } catch (e) { console.error(e); return []; }
+}
+
+/** Portada de la tarjeta: la primera foto del día más reciente que tenga fotos. */
+async function setPlanCover(pl, base, known = []) {
+  const e = [...pl.entries].filter(x => x.photoIds?.length).sort((a, b) => entryKey(b).localeCompare(entryKey(a)))[0];
+  const first = e?.photoIds[0] || '';
+  if (!first) { pl.cover = ''; pl.coverId = ''; return; }
+  if (first === base?.coverId && base.cover) { pl.cover = base.cover; pl.coverId = first; return; }
+  let thumb = known.find(x => x.id === first)?.thumb;
+  if (!thumb) { try { thumb = (await cloud.photos(pl.id, 'plans')).find(x => x.id === first)?.thumb; } catch { /* sin portada */ } }
+  pl.cover = thumb ? await makeCover(thumb) : '';
+  pl.coverId = pl.cover ? first : '';
+}
+
+function visiblePlans() {
+  const q = norm(state.planSearch);
+  let items = state.plans;
+  if (q) {
+    items = items.filter(pl => norm([pl.title, pl.description, pl.notes,
+      ...pl.entries.flatMap(e => [e.place, e.notes, ...entryPlaces(e).map(p => p.name)])].join(' ')).includes(q));
+  }
+  // Primero los que tienen un día próximo (el más cercano arriba); luego, el último que se hizo
+  return items.map(pl => ({ pl, s: planStats(pl) })).sort((a, b) =>
+    (!a.s.upcoming - !b.s.upcoming)
+    || (a.s.upcoming && b.s.upcoming ? entryKey(a.s.upcoming).localeCompare(entryKey(b.s.upcoming)) : 0)
+    || (b.s.last ? entryKey(b.s.last) : '').localeCompare(a.s.last ? entryKey(a.s.last) : '')
+    || (b.pl.createdAt || 0) - (a.pl.createdAt || 0)).map(x => x.pl);
+}
+
+function renderPlans() {
+  renderCounts();
+  if (document.activeElement !== $('#plan-search')) $('#plan-search').value = state.planSearch;
+  const err = $('#plans-error');
+  err.hidden = !state.plansError;
+  err.innerHTML = state.plansError
+    ? `No se pueden leer los planes (${esc(state.plansError)}). Si eres el propietario, vuelve a pegar <code>firestore.rules</code> en Firebase → Firestore Database → Reglas y pulsa <em>Publicar</em>: hay una sección nueva para los planes.`
+    : '';
+  const items = visiblePlans();
+  $('#plan-list').innerHTML = items.map(planCardHtml).join('');
+  const empty = $('#plans-empty');
+  empty.hidden = items.length > 0 || !!state.plansError;
+  if (!empty.hidden) {
+    empty.innerHTML = state.plans.length
+      ? `<div class="big">🔎</div><p>Ningún plan coincide con la búsqueda.</p>`
+      : `<div class="big">📋</div><p>Cread un plan por cada cosa que os guste hacer (🥾 Senderismo, 🎬 Cine, 🍻 Ruta de tapas…)<br>y apuntad en él cada día que lo hagáis.</p><button class="btn btn-primary" type="button" data-action="plan-new">+ Nuevo plan</button>`;
+  }
+}
+
+function planCardHtml(pl) {
+  const s = planStats(pl);
+  const meta = [
+    s.done.length ? `🔁 ${timesTxt(s.done.length)}` : 'Aún sin días',
+    s.last ? `Última: ${fmtDate(resvStart(s.last))}` : '',
+    (n => (n ? `📷 ${n}` : ''))(pl.entries.reduce((t, e) => t + (e.photoIds?.length || 0), 0)),
+  ].filter(Boolean);
+  return `<li class="card no-drag plan-card" data-action="plan" data-id="${esc(pl.id)}" tabindex="0">
+    ${pl.cover ? `<div class="thumb plan-thumb"><img src="${esc(pl.cover)}" alt=""><span aria-hidden="true">${esc(pl.emoji || '📋')}</span></div>` : `<div class="thumb" aria-hidden="true">${esc(pl.emoji || '📋')}</div>`}
+    <div class="card-main">
+      <p class="card-title">${esc(pl.title || 'Plan sin nombre')}</p>
+      <div class="card-meta">${meta.map(m => `<span>${esc(m)}</span>`).join('<span aria-hidden="true">·</span>')}</div>
+      ${s.upcoming ? `<span class="resv-chip">📅 Próximo: ${esc(entryWhen(s.upcoming))}</span>` : ''}
+    </div>
+  </li>`;
+}
+
+function entryHtml(pl, e) {
+  const future = entryFuture(e);
+  const places = entryPlaces(e);
+  const pid = esc(pl.id);
+  return `<div class="review-box plan-entry ${future ? 'future' : ''}">
+    <div class="row" style="justify-content:space-between">
+      <strong>${esc(entryWhen(e, true))}</strong>
+      ${e.rating ? `<span class="stars" aria-label="${e.rating} de 5">${starsTxt(e.rating)}</span>` : ''}
+    </div>
+    ${e.place ? `<div class="card-meta" style="margin-top:2px"><span>📍 ${esc(e.place)}</span></div>` : ''}
+    ${e.notes ? `<p class="review-text">${esc(e.notes)}</p>` : ''}
+    ${places.length ? `<div class="tagline">${places.map(p => `<button type="button" class="chip" data-action="detail" data-id="${esc(p.id)}">${esc(KIND_EMOJI[p.kind] || '📍')} ${esc(p.name)}</button>`).join('')}</div>` : ''}
+    ${e.photoIds?.length ? `<div class="gallery" data-entry-gallery="${esc(e.id)}">${e.photoIds.map(() => '<div class="ph ph-loading"></div>').join('')}</div>` : ''}
+    <div class="row" style="justify-content:space-between;margin-top:6px">
+      <span class="edited-by" style="margin:0">${e.by ? `Apuntado por ${esc(personName(e.by))}` : ''}${e.updatedBy && e.updatedAt !== e.at ? ` · editado por ${esc(personName(e.updatedBy))}` : ''}</span>
+      <span class="row">
+        ${future ? `<a class="btn btn-ghost btn-sm" href="${esc(entryGcalUrl(pl, e))}" target="_blank" rel="noopener" title="Añadir a Google Calendar">📆</a>` : ''}
+        <button class="btn btn-ghost btn-sm" type="button" data-action="plan-entry-edit" data-id="${pid}" data-entry="${esc(e.id)}">✏️ Editar</button>
+      </span>
+    </div>
+  </div>`;
+}
+
+async function showPlan(id) {
+  const pl = state.plans.find(x => x.id === id);
+  if (!pl) { toast('Ese plan ya no existe'); closeSheet(); return; }
+  const s = planStats(pl);
+  const thisYear = String(new Date().getFullYear());
+  const yearCount = s.done.filter(e => e.date.startsWith(thisYear)).length;
+  const sinceLast = s.last ? Math.round((resvStart({ date: localISO() }) - resvStart({ date: s.last.date })) / 864e5) : null;
+  // Días hechos agrupados por año
+  let doneHtml = '';
+  let year = '';
+  for (const e of s.done) {
+    const y = e.date.slice(0, 4);
+    if (y !== year) {
+      year = y;
+      const n = s.done.filter(x => x.date.startsWith(y)).length;
+      doneHtml += `<div class="filter-label plan-year">${esc(y)} · ${timesTxt(n)}</div>`;
+    }
+    doneHtml += entryHtml(pl, e);
+  }
+  openSheet(`
+    <h2>${esc(pl.emoji || '📋')} ${esc(pl.title || 'Plan sin nombre')}</h2>
+    ${pl.description ? `<p class="review-text">${esc(pl.description)}</p>` : ''}
+    <div class="plan-stats">
+      <div><strong>${s.done.length}</strong><span>${s.done.length === 1 ? 'vez' : 'veces'}</span></div>
+      <div><strong>${yearCount}</strong><span>en ${thisYear}</span></div>
+      <div><strong>${sinceLast === null ? '—' : sinceLast || 'Hoy'}</strong><span>${sinceLast === null ? 'sin días aún' : sinceLast === 0 ? 'la última vez' : sinceLast === 1 ? 'día desde la última' : 'días desde la última'}</span></div>
+    </div>
+    <div class="sheet-actions" style="margin-top:12px">
+      <button class="btn btn-primary" type="button" data-action="plan-entry-new" data-id="${esc(pl.id)}">+ Apuntar un día</button>
+    </div>
+    ${s.next.length ? `<div class="filter-label" style="margin-top:16px">📅 Próximos</div>${s.next.map(e => entryHtml(pl, e)).join('')}` : ''}
+    ${s.done.length ? `<div class="filter-label" style="margin-top:16px">Días que lo habéis hecho</div>${doneHtml}`
+      : `<p class="muted" style="margin-top:14px">Aún no habéis apuntado ningún día. Pulsad <em>+ Apuntar un día</em> cada vez que lo hagáis.</p>`}
+    ${pl.links?.length ? `<div class="filter-label" style="margin-top:16px">Enlaces</div>
+      <ul class="plan-links">${pl.links.map(u => `<li><a href="${esc(safeHref(u))}" target="_blank" rel="noopener">${esc(u.replace(/^https?:\/\/(www\.)?/, ''))}</a></li>`).join('')}</ul>` : ''}
+    ${pl.notes ? `<div class="filter-label" style="margin-top:16px">Notas</div><p class="review-text">${esc(pl.notes)}</p>` : ''}
+    <p class="edited-by">Creado por ${esc(personName(pl.createdBy))}${pl.createdAt ? ' · ' + esc(fmtDate(pl.createdAt)) : ''}</p>
+    <div class="sheet-actions">
+      <button class="btn" type="button" data-action="plan-edit" data-id="${esc(pl.id)}">Editar plan</button>
+      <span class="spacer"></span>
+      <button class="btn btn-danger" type="button" data-action="plan-delete" data-id="${esc(pl.id)}">Eliminar plan</button>
+    </div>`);
+
+  if (pl.entries.some(e => e.photoIds?.length)) {
+    const byId = new Map((await loadPlanPhotos(pl)).map(ph => [ph.id, ph]));
+    pl.entries.forEach(e => {
+      const g = $(`[data-entry-gallery="${CSS.escape(e.id)}"]`);
+      if (g) g.innerHTML = (e.photoIds || []).map(x => byId.get(x)).filter(Boolean).map(ph => photoImg(ph, `Foto de ${pl.title}`)).join('');
+    });
+  }
+}
+
+function entryGcalUrl(pl, e) {
+  const [a, b] = calRange({ date: e.date, time: e.time || '' });
+  const places = entryPlaces(e);
+  const details = [e.notes, places.length ? 'Sitios: ' + places.map(p => p.name).join(', ') : '', 'Plan guardado en Mis Sitios'].filter(Boolean).join('\n\n');
+  const where = e.place || (places.length === 1 ? calWhere(places[0]) : '');
+  return 'https://calendar.google.com/calendar/render?action=TEMPLATE'
+    + '&text=' + encodeURIComponent(`${pl.emoji || '📋'} ${pl.title || 'Plan'}${e.place ? ': ' + e.place : ''}`)
+    + '&dates=' + a + '/' + b
+    + '&details=' + encodeURIComponent(details)
+    + (where ? '&location=' + encodeURIComponent(where) : '');
+}
+
+/** Formulario del plan (la lista): título, icono, descripción, enlaces y notas. */
+function showPlanForm(pl = null, withPlace = '') {
+  const v = pl || { emoji: '📋', links: [] };
+  openSheet(`
+    <h2>${pl ? 'Editar plan' : 'Nuevo plan'}</h2>
+    ${pl ? '' : `<p class="muted small">Un plan es algo que hacéis a menudo (🥾 Senderismo, 🎬 Cine, 🍻 Ruta de tapas…). Después, dentro, apuntaréis cada día que lo hagáis.</p>`}
+    <form id="plan-form" data-id="${pl ? esc(pl.id) : ''}" data-with-place="${esc(withPlace)}">
+      <div class="field-row plan-title-row">
+        <label class="field">Icono
+          <select name="emoji">${[...new Set([v.emoji || '📋', ...PLAN_EMOJIS])].map(e => `<option ${e === v.emoji ? 'selected' : ''}>${esc(e)}</option>`).join('')}</select>
+        </label>
+        <label class="field">Nombre *<input name="title" required value="${esc(v.title)}" placeholder="Senderismo, cine, ruta de tapas…" autocomplete="off"></label>
+      </div>
+      <label class="field">Descripción<textarea name="description" placeholder="Rutas por la sierra, con quién vamos…">${esc(v.description)}</textarea></label>
+      <label class="field">Enlaces <span class="help">Uno por línea: rutas, webs, listas…</span><textarea name="links" rows="3" inputmode="url">${esc((v.links || []).join('\n'))}</textarea></label>
+      <label class="field">Notas<textarea name="notes" placeholder="Qué llevar, ideas para la próxima vez…">${esc(v.notes)}</textarea></label>
+      <div class="sheet-actions">
+        <button class="btn btn-primary" type="submit">${pl ? 'Guardar' : 'Crear plan'}</button>
+        <button class="btn btn-ghost" type="button" ${pl ? `data-action="plan" data-id="${esc(pl.id)}"` : 'data-close'}>Cancelar</button>
+      </div>
+    </form>`);
+}
+
+function submitPlan(form) {
+  const fd = new FormData(form);
+  const id = form.dataset.id;
+  const existing = id ? state.plans.find(x => x.id === id) : null;
+  const title = fd.get('title').trim();
+  if (!title) { toast('Ponle un nombre al plan'); return; }
+  const pl = existing ? { ...existing } : { id: uid(), entries: [], createdAt: Date.now(), createdBy: me() };
+  Object.assign(pl, {
+    title,
+    emoji: fd.get('emoji') || '📋',
+    description: fd.get('description').trim(),
+    links: fd.get('links').split(/\s*\n\s*/).map(s => s.trim()).filter(Boolean),
+    notes: fd.get('notes').trim(),
+  });
+  savePlan(pl);
+  if (existing) { showPlan(pl.id); toast('Plan guardado'); return; }
+  logActivity('plan', null, { planId: pl.id, planTitle: pl.title });
+  toast('Plan creado');
+  // Recién creado: directamente a apuntar el primer día (con el sitio, si se creó desde su ficha)
+  showEntryForm(pl.id, '', form.dataset.withPlace || '');
+}
+
+function deletePlan(id) {
+  const pl = state.plans.find(x => x.id === id);
+  if (!pl) return;
+  const n = pl.entries.length;
+  const nPhotos = pl.entries.reduce((t, e) => t + (e.photoIds?.length || 0), 0);
+  if (!confirm(`¿Eliminar el plan «${pl.title}»${n ? ` y sus ${n} ${n === 1 ? 'día apuntado' : 'días apuntados'}` : ''}${nPhotos ? `, con ${nPhotos} ${nPhotos === 1 ? 'foto' : 'fotos'}` : ''}? Se borrará para todos. Los sitios de la lista no se tocan.`)) return;
+  state.plans = state.plans.filter(x => x.id !== id);
+  closeSheet();
+  if (state.tab === 'planes') renderPlans(); else renderCounts();
+  cloud.deletePlan(id).then(photos => forgetPhotos(photos.map(ph => ph.id), photos)).catch(onWriteError);
+  toast('Plan eliminado');
+}
+
+// ---- Días de un plan ----
+function ratingSeg(value) {
+  return `<div class="seg" role="radiogroup" aria-label="Valoración">
+    ${[0, 1, 2, 3, 4, 5].map(v => `<input type="radio" id="erating-${v}" name="rating" value="${v}" ${Number(value || 0) === v ? 'checked' : ''}><label for="erating-${v}">${v ? v + '★' : '—'}</label>`).join('')}
+  </div>`;
+}
+
+async function showEntryForm(planId, entryId = '', withPlace = '') {
+  const pl = state.plans.find(x => x.id === planId);
+  if (!pl) return;
+  const e = (entryId && pl.entries.find(x => x.id === entryId)) || { date: localISO(), placeIds: withPlace ? [withPlace] : [] };
+  const ids = new Set(e.photoIds || []);
+  const existing = ids.size ? (await loadPlanPhotos(pl)).filter(ph => ids.has(ph.id)).sort((a, b) => e.photoIds.indexOf(a.id) - e.photoIds.indexOf(b.id)) : [];
+  reviewDraft = { planId: pl.id, entryId, photos: existing, removed: [] };
+  const chosen = new Set(e.placeIds || []);
+  // Los elegidos primero; luego pendientes y probados por nombre
+  const places = [...state.places].sort((a, b) => (chosen.has(b.id) - chosen.has(a.id))
+    || (a.status === b.status ? 0 : a.status === 'pendientes' ? -1 : 1)
+    || (a.name || '').localeCompare(b.name || '', 'es'));
+  // Sugerencias de lugar: los que ya se han usado en este plan
+  const usedPlaces = [...new Set(pl.entries.map(x => x.place).filter(Boolean))];
+  openSheet(`
+    <h2>${esc(pl.emoji || '📋')} ${entryId ? 'Editar día' : 'Apuntar un día'}: ${esc(pl.title)}</h2>
+    <form id="entry-form" data-plan="${esc(pl.id)}" data-entry="${esc(entryId)}">
+      <div class="grid-2">
+        <label class="field">Día *<input type="date" name="date" required value="${esc(e.date)}"></label>
+        <label class="field">Hora<input type="time" name="time" value="${esc(e.time || '')}"></label>
+      </div>
+      <p class="muted small" style="margin-top:-6px">Si la fecha es futura, queda como «Próximo» y podéis añadirlo al calendario.</p>
+      <label class="field">Dónde / qué <input name="place" list="entry-places" value="${esc(e.place)}" placeholder="Peñalara, Cascadas del Purgatorio…" autocomplete="off">
+        <datalist id="entry-places">${usedPlaces.map(x => `<option value="${esc(x)}">`).join('')}</datalist>
+      </label>
+      <div class="field">Valoración ${ratingSeg(e.rating)}</div>
+      <label class="field">Notas<textarea name="notes" placeholder="Cómo fue, distancia, con quién…">${esc(e.notes)}</textarea></label>
+      <div class="field">Fotos
+        <div class="row">
+          <label class="btn btn-sm" for="photo-input">📷 Añadir fotos</label>
+          <input id="photo-input" type="file" accept="image/*" multiple hidden>
+        </div>
+        <div class="gallery" id="review-gallery"></div>
+        ${!amAlbumOwner() ? `<span class="help">Las fotos originales se suben al álbum compartido desde el móvil de ${esc(albumOwner().split('@')[0])}.</span>`
+          : gp.enabled() ? '' : `<span class="help">Sin Google Fotos conectado solo se guarda la versión reducida de las fotos (Ajustes).</span>`}
+      </div>
+      ${places.length ? `<details class="plan-picker-wrap" ${chosen.size ? 'open' : ''}>
+        <summary>Sitios de la lista <span class="muted small">(opcional${chosen.size ? ` · ${chosen.size} elegido${chosen.size === 1 ? '' : 's'}` : ''})</span></summary>
+        <input type="search" id="plan-place-q" placeholder="Buscar sitio…" autocomplete="off">
+        <div class="plan-picker" id="plan-picker">${places.map(p => `<label class="check" data-q="${esc(norm([p.name, p.cuisine, p.area, p.city].join(' ')))}">
+          <input type="checkbox" name="placeIds" value="${esc(p.id)}" ${chosen.has(p.id) ? 'checked' : ''}>
+          <span>${esc(KIND_EMOJI[p.kind] || '📍')} ${esc(p.name || 'Sin nombre')}<span class="muted small"> · ${p.status === 'probados' ? 'Probado' : 'Pendiente'}${p.city ? ' · ' + esc(p.city) : ''}</span></span>
+        </label>`).join('')}</div>
+      </details>` : ''}
+      <div class="sheet-actions">
+        <button class="btn btn-primary" type="submit">Guardar</button>
+        <button class="btn btn-ghost" type="button" data-action="plan" data-id="${esc(pl.id)}">Cancelar</button>
+        ${entryId ? `<span class="spacer"></span><button class="btn btn-danger" type="button" data-action="plan-entry-delete" data-id="${esc(pl.id)}" data-entry="${esc(entryId)}">Borrar día</button>` : ''}
+      </div>
+    </form>`);
+  paintReviewGallery();
+}
+
+function filterPlanPicker(q) {
+  const n = norm(q);
+  $$('#plan-picker .check').forEach(el => { el.hidden = !!n && !el.dataset.q.includes(n) && !el.querySelector('input').checked; });
+}
+
+async function submitEntry(form) {
+  const base = state.plans.find(x => x.id === form.dataset.plan);
+  const draft = reviewDraft;
+  if (!base || draft?.planId !== base.id) return;
+  const fd = new FormData(form);
+  const date = fd.get('date');
+  if (!date) { toast('Elige el día'); return; }
+  const saving = beginPhotoSave(draft, { col: 'plans', id: base.id }); // antes de cualquier await
+  const btn = form.querySelector('[type=submit]');
+  btn.disabled = true;
+  await saving.store();
+  const entryId = form.dataset.entry;
+  const prev = entryId ? base.entries.find(x => x.id === entryId) : null;
+  const now = Date.now();
+  const e = {
+    ...(prev || { id: uid(), by: me(), at: now }),
+    date,
+    time: fd.get('time') || '',
+    place: fd.get('place').trim(),
+    rating: Number(fd.get('rating')) || 0,
+    notes: fd.get('notes').trim(),
+    placeIds: fd.getAll('placeIds'),
+    photoIds: draft.photos.map(x => x.id),
+    updatedBy: me(), updatedAt: now, // en un día nuevo, igual que `at`: no se muestra «editado por»
+  };
+  const pl = { ...base, entries: [...base.entries.filter(x => x.id !== e.id), e] };
+  await setPlanCover(pl, base, draft.photos);
+  savePlan(pl);
+  if (!prev) logActivity('plan', null, { planId: base.id, planTitle: base.title, entry: true, date: e.date, time: e.time, entryPlace: e.place, future: entryFuture(e), photos: e.photoIds.length });
+  reviewDraft = null;
+  const msgs = [prev ? 'Día guardado.' : entryFuture(e) ? `📅 Apuntado para ${entryWhen(e).toLowerCase()}.` : `🔁 ¡${timesTxt(planStats(pl).done.length)}!`, ...await saving.upload(btn)];
+  toast(msgs.join(' '), msgs.length > 1 ? 4500 : 2600);
+  showPlan(base.id);
+}
+
+async function deleteEntry(planId, entryId) {
+  const base = state.plans.find(x => x.id === planId);
+  const e = base?.entries.find(x => x.id === entryId);
+  const ids = e?.photoIds || [];
+  if (!e || !confirm(`¿Borrar el día ${entryWhen(e, true)}${e.place ? ` (${e.place})` : ''}${ids.length ? ` y sus ${ids.length} ${ids.length === 1 ? 'foto' : 'fotos'}` : ''} de «${base.title}»? Se borrará para todos.`)) return;
+  if (ids.length) {
+    const photos = (await loadPlanPhotos(base)).filter(ph => ids.includes(ph.id));
+    for (const id of ids) cloud.deletePhoto(planId, id, 'plans').catch(onWriteError);
+    forgetPhotos(ids, photos);
+  }
+  const pl = { ...base, entries: base.entries.filter(x => x.id !== entryId) };
+  await setPlanCover(pl, base);
+  savePlan(pl);
+  reviewDraft = null;
+  showPlan(planId);
+  toast('Día borrado');
+}
+
+/** Desde la ficha de un sitio: apuntar un día de un plan con ese sitio. */
+function showAddToPlan(placeId) {
+  const p = state.places.find(x => x.id === placeId);
+  if (!p) return;
+  const plans = visiblePlansAll();
+  openSheet(`
+    <h2>📋 ${esc(p.name)}: apuntar en un plan</h2>
+    ${state.plansError ? `<p class="note small">No se pueden leer los planes (${esc(state.plansError)}).</p>` : ''}
+    ${plans.length ? `<p class="muted small">Elige el plan: se apuntará un día con este sitio.</p>
+      <ul class="activity">${plans.map(pl => `<li><button type="button" class="act" data-action="plan-entry-new" data-id="${esc(pl.id)}" data-place="${esc(p.id)}">
+        <span class="act-ico">${esc(pl.emoji || '📋')}</span>
+        <span class="act-body"><span>${esc(pl.title)}</span><span class="muted small">${pl.entries.length ? timesTxt(planStats(pl).done.length) : 'Aún sin días'}</span></span>
+      </button></li>`).join('')}</ul>` : '<p class="muted">Aún no tenéis planes.</p>'}
+    <div class="sheet-actions">
+      <button class="btn btn-primary" type="button" data-action="plan-new-with" data-id="${esc(p.id)}">+ Nuevo plan</button>
+      <button class="btn btn-ghost" type="button" data-action="detail" data-id="${esc(p.id)}">Volver</button>
+    </div>`);
+}
+const visiblePlansAll = () => { const q = state.planSearch; state.planSearch = ''; const r = visiblePlans(); state.planSearch = q; return r; };
+
 // ---------- Hoja modal ----------
 const sheet = () => $('#sheet');
 function openSheet(html) {
@@ -1429,6 +1859,7 @@ async function showDetail(id) {
     <dl class="kv">${rows.map(([k, v, html]) => `<dt>${k}</dt><dd>${html ? v : esc(v)}</dd>`).join('')}</dl>
     ${p.dishes?.length ? `<div class="filter-label">Platos a probar</div><div class="tagline">${p.dishes.map(d => `<span class="tag">${esc(d)}</span>`).join('')}</div>` : ''}
     ${p.notes ? `<div class="filter-label" style="margin-top:10px">Notas</div><p class="review-text">${esc(p.notes)}</p>` : ''}
+    ${plansWith(p.id).length ? `<div class="filter-label" style="margin-top:10px">En planes</div><div class="tagline">${plansWith(p.id).map(pl => `<button type="button" class="chip" data-action="plan" data-id="${esc(pl.id)}">${esc(pl.emoji || '📋')} ${esc(pl.title)}</button>`).join('')}</div>` : ''}
     <div class="row" style="margin-top:12px">
       <a class="btn btn-sm" href="${esc(mapsUrl(p))}" target="_blank" rel="noopener">🗺️ Google Maps</a>
       ${p.url ? `<a class="btn btn-sm" href="${esc(safeHref(p.url))}" target="_blank" rel="noopener">▶️ Ver vídeo (${esc(p.platform || 'enlace')})</a>` : ''}
@@ -1461,6 +1892,7 @@ async function showDetail(id) {
       <button class="btn btn-primary" type="button" data-action="review" data-id="${esc(p.id)}">${reviews.length ? '➕ Nueva reseña' : '⭐ Ya lo hemos probado'}</button>
       ${hasResv(p) ? '' : `<button class="btn" type="button" data-action="reserve" data-id="${esc(p.id)}">📅 Reservado</button>`}
       <button class="btn" type="button" data-action="edit" data-id="${esc(p.id)}">Editar datos</button>
+      <button class="btn" type="button" data-action="plan-add" data-id="${esc(p.id)}">📋 A un plan</button>
       ${p.status === 'probados' ? `<button class="btn btn-ghost" type="button" data-action="to-pending" data-id="${esc(p.id)}">Mover a pendientes</button>` : ''}
       <span class="spacer"></span>
       <button class="btn btn-danger" type="button" data-action="delete" data-id="${esc(p.id)}">Eliminar</button>
@@ -1618,7 +2050,9 @@ async function openLightbox(img) {
 }
 
 // ---------- Reseña conjunta ----------
-let reviewDraft = null; // { placeId, reviewId, rating, photos: [...], removed: [...] }
+// Borrador de fotos del formulario abierto: una reseña { placeId, reviewId, rating, photos, removed }
+// o un día de un plan { planId, entryId, photos, removed }. Lo usan la galería y «📷 Añadir fotos».
+let reviewDraft = null;
 
 /** Abre el formulario de una reseña: la indicada por `rid` (editar) o una nueva. */
 async function showReview(id, rid = '') {
@@ -1706,34 +2140,81 @@ async function addReviewPhotos(files) {
   paintReviewGallery();
 }
 
+/**
+ * Empieza a guardar las fotos de un borrador (reseña o día de un plan). Hay que llamarla al principio del
+ * envío, antes de cualquier await: puede pedir el token de Google, y el navegador solo abre su ventana si
+ * viene directamente del clic. target = { col: 'places' | 'plans', id }.
+ */
+function beginPhotoSave(draft, target) {
+  const newPhotos = draft.photos.filter(x => x.isNew);
+  const myRemoved = draft.removed.filter(x => x.gid && x.gOwner === myEmail());
+  const viaQueue = !amAlbumOwner(); // no soy el propietario: el original va a la cola para su álbum
+  const useGoogle = !viaQueue && gp.enabled() && (newPhotos.length || myRemoved.length);
+  const tokenReady = useGoogle && !gp.hasToken() ? gp.requestToken('').catch(e => e) : Promise.resolve();
+  const key = target.col === 'plans' ? 'planId' : 'placeId';
+  return {
+    newPhotos,
+    /** Guarda las miniaturas en la lista compartida y deja los originales en la cola o pendientes de subir. */
+    async store() {
+      for (const ph of newPhotos) {
+        cloud.savePhoto(target.id, { id: ph.id, thumb: ph.thumb, gid: '', gOwner: '', by: me(), createdAt: Date.now() }, target.col).catch(onWriteError);
+        if (viaQueue) cloud.enqueueUpload({ id: ph.id, [key]: target.id, by: me(), createdAt: Date.now() }, ph.blob).catch(onWriteError);
+        else if (gp.enabled()) await db.put('uploads', { id: ph.id, [key]: target.id, blob: ph.blob });
+      }
+      for (const ph of draft.removed) {
+        cloud.deletePhoto(target.id, ph.id, target.col).catch(onWriteError);
+        db.del('uploads', ph.id).catch(() => {});
+        if (!ph.gid && !ph.isNew) cloud.dequeue(ph.id).catch(() => {});
+      }
+    },
+    /** Después de guardar los datos: sube los originales a Google Fotos. Devuelve los mensajes del aviso. */
+    async upload(btn) {
+      newPhotos.forEach(ph => URL.revokeObjectURL(ph.url));
+      const msgs = [];
+      if (viaQueue && newPhotos.length) msgs.push(`Los originales se subirán al álbum compartido cuando ${albumOwner().split('@')[0]} abra la app.`);
+      if (!useGoogle) return msgs;
+      btn.textContent = 'Subiendo fotos…';
+      const tokErr = await tokenReady;
+      if (tokErr instanceof Error) {
+        if (newPhotos.length) msgs.push('Las fotos originales se subirán a Google Fotos al sincronizar (Ajustes).');
+        return msgs;
+      }
+      try {
+        if (myRemoved.length) await gp.removeFromAlbum(myRemoved.map(x => x.gid)).catch(() => {});
+        const n = await uploadPending(newPhotos.map(x => x.id));
+        processQueue().catch(console.error); // de paso, las fotos que hayan dejado los demás
+        if (n < newPhotos.length) msgs.push(`Subidas ${n} de ${newPhotos.length} fotos a Google Fotos; el resto queda pendiente (Ajustes).`);
+        else if (n) msgs.push(`${n} ${n === 1 ? 'foto subida' : 'fotos subidas'} a Google Fotos.`);
+      } catch (e) {
+        msgs.push(`No se pudieron subir las fotos (${e.message}). Quedan pendientes en Ajustes.`);
+      }
+      return msgs;
+    },
+  };
+}
+
+/** Tras borrar fotos de la lista: quita sus originales pendientes, de la cola y (las mías) del álbum. */
+function forgetPhotos(ids, photos) {
+  for (const id of ids) {
+    db.del('uploads', id).catch(() => {});
+    if (!photos.find(ph => ph.id === id)?.gid) cloud.dequeue(id).catch(() => {});
+  }
+  const mine = photos.filter(ph => ph.gid && ph.gOwner === myEmail()).map(ph => ph.gid);
+  if (mine.length && gp.enabled() && gp.hasToken()) gp.removeFromAlbum(mine).catch(() => {});
+}
+
 async function submitReview(form) {
   if (!new FormData(form).get('category')) { toast('Elige la categoría (aperitivo, comida, cóctel…)'); return; }
   if (!reviewDraft.rating) { toast('Elige una valoración de 1 a 5 estrellas'); return; }
   const draft = reviewDraft;
-  const newPhotos = draft.photos.filter(x => x.isNew);
-  const myRemoved = draft.removed.filter(x => x.gid && x.gOwner === myEmail());
-  // Pedir el token ANTES de cualquier await para que el navegador no bloquee la ventana de Google.
-  const viaQueue = !amAlbumOwner(); // no soy el propietario: el original va a la cola para su álbum
-  const useGoogle = !viaQueue && gp.enabled() && (newPhotos.length || myRemoved.length);
-  const tokenReady = useGoogle && !gp.hasToken() ? gp.requestToken('').catch(e => e) : Promise.resolve();
-
   const base = state.places.find(x => x.id === draft.placeId);
   if (!base) return;
+  const saving = beginPhotoSave(draft, { col: 'places', id: base.id }); // antes de cualquier await
   const p = { ...base };
   const fd = new FormData(form);
   const btn = form.querySelector('[type=submit]');
   btn.disabled = true;
-
-  for (const ph of newPhotos) {
-    cloud.savePhoto(p.id, { id: ph.id, thumb: ph.thumb, gid: '', gOwner: '', by: me(), createdAt: Date.now() }).catch(onWriteError);
-    if (viaQueue) cloud.enqueueUpload({ id: ph.id, placeId: p.id, by: me(), createdAt: Date.now() }, ph.blob).catch(onWriteError);
-    else if (gp.enabled()) await db.put('uploads', { id: ph.id, placeId: p.id, blob: ph.blob });
-  }
-  for (const ph of draft.removed) {
-    cloud.deletePhoto(p.id, ph.id).catch(onWriteError);
-    db.del('uploads', ph.id).catch(() => {});
-    if (!ph.gid && !ph.isNew) cloud.dequeue(ph.id).catch(() => {});
-  }
+  await saving.store();
   const prev = base.reviews.find(x => x.id === draft.reviewId);
   const review = {
     id: prev?.id || uid(),
@@ -1759,27 +2240,8 @@ async function submitReview(form) {
   savePlace(p);
   if (!prev) logActivity('review', p, { rating: review.rating, category: review.category });
   reviewDraft = null;
-  newPhotos.forEach(ph => URL.revokeObjectURL(ph.url));
 
-  const msgs = wasPending ? ['¡Movido a Probados!'] : [];
-  if (viaQueue && newPhotos.length) msgs.push(`Los originales se subirán al álbum compartido cuando ${albumOwner().split('@')[0]} abra la app.`);
-  if (useGoogle) {
-    btn.textContent = 'Subiendo fotos…';
-    const tokErr = await tokenReady;
-    if (tokErr instanceof Error) {
-      if (newPhotos.length) msgs.push('Las fotos originales se subirán a Google Fotos al sincronizar (Ajustes).');
-    } else {
-      try {
-        if (myRemoved.length) await gp.removeFromAlbum(myRemoved.map(x => x.gid)).catch(() => {});
-        const n = await uploadPending(newPhotos.map(x => x.id));
-        processQueue().catch(console.error); // de paso, las fotos que hayan dejado los demás
-        if (n < newPhotos.length) msgs.push(`Subidas ${n} de ${newPhotos.length} fotos a Google Fotos; el resto queda pendiente (Ajustes).`);
-        else if (n) msgs.push(`${n} ${n === 1 ? 'foto subida' : 'fotos subidas'} a Google Fotos.`);
-      } catch (e) {
-        msgs.push(`No se pudieron subir las fotos (${e.message}). Quedan pendientes en Ajustes.`);
-      }
-    }
-  }
+  const msgs = [...(wasPending ? ['¡Movido a Probados!'] : []), ...await saving.upload(btn)];
   if (msgs.length) toast(msgs.join(' '), msgs.length > 1 ? 4500 : 2600);
   if (location.hash !== '#probados') location.hash = '#probados'; else renderList();
   showDetail(p.id);
@@ -1808,13 +2270,8 @@ async function deleteReview(id, rid) {
   const ids = new Set(rv.photoIds || []);
   let photos = [];
   if (ids.size) { try { photos = (await cloud.photos(id)).filter(ph => ids.has(ph.id)); } catch { /* nada */ } }
-  for (const phId of ids) {
-    cloud.deletePhoto(id, phId).catch(onWriteError);
-    db.del('uploads', phId).catch(() => {});
-    if (!photos.find(ph => ph.id === phId)?.gid) cloud.dequeue(phId).catch(() => {});
-  }
-  const mine = photos.filter(ph => ph.gid && ph.gOwner === myEmail()).map(ph => ph.gid);
-  if (mine.length && gp.enabled() && gp.hasToken()) gp.removeFromAlbum(mine).catch(() => {});
+  for (const phId of ids) cloud.deletePhoto(id, phId).catch(onWriteError);
+  forgetPhotos(ids, photos);
   await setPhotosAndCover(p, base);
   savePlace(p);
   reviewDraft = null;
@@ -1830,9 +2287,29 @@ function photoDescription(place) {
     .filter(Boolean).join(' · ');
 }
 
-function photoFileName(place, id, blob) {
+function photoFileName(name, id, blob) {
   const ext = ((blob.type || 'image/jpeg').split('/')[1] || 'jpg').replace('jpeg', 'jpg');
-  return `${(place.name || 'foto').replace(/[^\p{L}\d]+/gu, '-')}-${id.slice(0, 6)}.${ext}`;
+  return `${(name || 'foto').replace(/[^\p{L}\d]+/gu, '-')}-${id.slice(0, 6)}.${ext}`;
+}
+
+/**
+ * A quién pertenece una foto pendiente de subir o de la cola: a un sitio (placeId) o a un plan (planId).
+ * Devuelve null si ya no existe, y undefined si aún no se sabe (los planes no han llegado): no hay que tocarla.
+ */
+function photoOwner(rec) {
+  if (rec.planId) {
+    if (!state.plansLoaded) return undefined;
+    const pl = state.plans.find(x => x.id === rec.planId);
+    if (!pl) return null;
+    const e = pl.entries.find(x => (x.photoIds || []).includes(rec.id));
+    return {
+      col: 'plans', id: pl.id, has: !!e, name: pl.title,
+      description: [`${pl.emoji || ''} ${pl.title}`.trim(), e?.place, e ? fmtDate(resvStart(e)) : '', 'Mis Sitios'].filter(Boolean).join(' · '),
+    };
+  }
+  const place = state.places.find(p => p.id === rec.placeId);
+  if (!place) return null;
+  return { col: 'places', id: place.id, has: !!place.photoIds?.includes(rec.id), name: place.name, description: photoDescription(place) };
 }
 
 // ---- Cola para el álbum compartido ----
@@ -1867,8 +2344,10 @@ function startQueue() {
 /** Quien no es el propietario: las fotos que tuviera pendientes para su propio Google Fotos pasan a la cola. */
 async function localUploadsToQueue() {
   for (const rec of await db.all('uploads')) {
-    if (!state.places.some(p => p.id === rec.placeId)) { await db.del('uploads', rec.id); continue; }
-    await cloud.enqueueUpload({ id: rec.id, placeId: rec.placeId, by: me(), createdAt: Date.now() }, rec.blob);
+    const owner = photoOwner(rec);
+    if (owner === undefined) continue;
+    if (!owner) { await db.del('uploads', rec.id); continue; }
+    await cloud.enqueueUpload({ id: rec.id, [owner.col === 'plans' ? 'planId' : 'placeId']: owner.id, by: me(), createdAt: Date.now() }, rec.blob);
     await db.del('uploads', rec.id);
   }
 }
@@ -1880,18 +2359,19 @@ async function processQueue() {
   let n = 0;
   try {
     for (const e of [...state.queue]) {
-      const place = state.places.find(p => p.id === e.placeId);
-      if (!place) { await cloud.dequeue(e.id); continue; } // el sitio ya no existe
-      if (!place.photoIds?.includes(e.id)) {
-        // La reseña puede no haber llegado aún; si pasa un día, la foto se quitó y se descarta
+      const owner = photoOwner(e);
+      if (owner === undefined) continue; // los planes aún no han llegado
+      if (!owner) { await cloud.dequeue(e.id); continue; } // el sitio o el plan ya no existe
+      if (!owner.has) {
+        // La reseña (o el día del plan) puede no haber llegado aún; si pasa un día, la foto se quitó y se descarta
         if (Date.now() - (e.createdAt || 0) > 86_400_000) await cloud.dequeue(e.id);
         continue;
       }
       try {
         const blob = await cloud.queuedBlob(e);
-        const [gid] = await gp.upload([{ blob, fileName: photoFileName(place, e.id, blob), description: photoDescription(place) }]);
+        const [gid] = await gp.upload([{ blob, fileName: photoFileName(owner.name, e.id, blob), description: owner.description }]);
         if (!gid) continue;
-        await cloud.updatePhoto(e.placeId, e.id, { gid, gOwner: myEmail() });
+        await cloud.updatePhoto(owner.id, e.id, { gid, gOwner: myEmail() }, owner.col);
         await cloud.dequeue(e.id);
         n++;
       } catch (err) {
@@ -1909,19 +2389,17 @@ async function processQueue() {
 async function uploadPending(onlyIds = null) {
   let recs = await db.all('uploads');
   if (onlyIds) recs = recs.filter(r => onlyIds.includes(r.id));
-  // Fotos de sitios que ya no existen: se descartan
-  for (const r of recs.filter(r => !state.places.some(p => p.id === r.placeId))) await db.del('uploads', r.id);
-  recs = recs.filter(r => state.places.some(p => p.id === r.placeId));
+  // Fotos de sitios o planes que ya no existen: se descartan
+  for (const r of recs.filter(r => photoOwner(r) === null)) await db.del('uploads', r.id);
+  recs = recs.filter(r => photoOwner(r));
   if (!recs.length) return 0;
-  const items = recs.map(rec => {
-    const place = state.places.find(p => p.id === rec.placeId);
-    return { blob: rec.blob, fileName: photoFileName(place, rec.id, rec.blob), description: photoDescription(place) };
-  });
+  const owners = recs.map(photoOwner);
+  const items = recs.map((rec, i) => ({ blob: rec.blob, fileName: photoFileName(owners[i].name, rec.id, rec.blob), description: owners[i].description }));
   const ids = await gp.upload(items);
   let n = 0;
   for (let i = 0; i < recs.length; i++) {
     if (!ids[i]) continue;
-    cloud.updatePhoto(recs[i].placeId, recs[i].id, { gid: ids[i], gOwner: myEmail() }).catch(onWriteError);
+    cloud.updatePhoto(owners[i].id, recs[i].id, { gid: ids[i], gOwner: myEmail() }, owners[i].col).catch(onWriteError);
     await db.del('uploads', recs[i].id);
     n++;
   }
@@ -1996,7 +2474,7 @@ async function connectGoogle() {
 // No hay servidor que envíe notificaciones push: con la app cerrada solo llegan los recordatorios de
 // reservas, y solo donde el navegador permite Periodic Background Sync (Chrome en Android, app instalada).
 const NOTIF_TYPES = [
-  ['add', '📍 Sitios nuevos'], ['review', '⭐ Reseñas'], ['roulette', '🎲 Ruleta'], ['reserve', '📅 Reservas que hace otra persona'],
+  ['add', '📍 Sitios nuevos'], ['review', '⭐ Reseñas'], ['roulette', '🎲 Ruleta'], ['reserve', '📅 Reservas que hace otra persona'], ['plan', '📋 Planes nuevos'],
   ['remind', '⏰ Recordatorios de reservas (ese día, un rato antes y después para la reseña)'],
 ];
 const notifSupported = () => 'Notification' in window;
@@ -2021,6 +2499,9 @@ function activityMsg(a) {
     case 'review': return { icon: '⭐', title: 'Nueva reseña', body: `${who} ha reseñado ${name}${a.rating ? ' ' + starsTxt(a.rating) : ''}${CATEGORIES[a.category] ? ` (${CATEGORIES[a.category][0].toLowerCase()})` : ''}` };
     case 'roulette': return { icon: '🎲', title: 'Ruleta', body: `${who} ha girado la ruleta y ha tocado ${name}` };
     case 'reserve': return { icon: '📅', title: a.changed ? 'Reserva cambiada' : 'Reserva', body: `${who} ha ${a.changed ? 'cambiado la reserva de' : 'reservado en'} ${name}${a.date ? ': ' + resvWhen(a).toLowerCase() : ''}` };
+    case 'plan': return a.entry
+      ? { icon: '📋', title: a.planTitle || 'Plan', body: `${who} ha apuntado «${a.planTitle || 'un plan'}» ${a.future ? 'para' : 'el'} ${resvWhen(a).toLowerCase()}${a.entryPlace ? ` (${a.entryPlace})` : ''}${a.photos ? ` 📷 ${a.photos}` : ''}` }
+      : { icon: '📋', title: 'Plan nuevo', body: `${who} ha creado el plan «${a.planTitle || 'sin nombre'}»` };
     default: return { icon: '🔔', title: 'Mis Sitios', body: `${who}: ${name}` };
   }
 }
@@ -2114,7 +2595,7 @@ function renderActivitySheet() {
       </button></li>`).join('')}</ul>
       <div class="filter-label" style="margin-top:14px">Últimos movimientos</div>` : ''}
     ${state.activityError ? `<p class="note small">No se puede leer el historial (${esc(state.activityError)}). Si eres el propietario, vuelve a pegar <code>firestore.rules</code> en Firebase → Firestore Database → Reglas y pulsa <em>Publicar</em>: hay una sección nueva para la actividad.</p>` : ''}
-    ${list.length ? `<ul class="activity">${list.map(a => { const m = activityMsg(a); return `<li><button type="button" class="act" ${a.placeId ? `data-action="detail" data-id="${esc(a.placeId)}"` : ''}>
+    ${list.length ? `<ul class="activity">${list.map(a => { const m = activityMsg(a); return `<li><button type="button" class="act" ${a.placeId ? `data-action="detail" data-id="${esc(a.placeId)}"` : a.planId ? `data-action="plan" data-id="${esc(a.planId)}"` : ''}>
         <span class="act-ico">${m.icon}</span>
         <span class="act-body"><span>${esc(m.body)}</span><span class="muted small">${esc(timeAgo(a.at))}</span></span>
       </button></li>`; }).join('')}</ul>` : (state.activityError ? '' : '<p class="muted">Aún no hay actividad. Aquí veréis lo que añade, reseña, reserva o sortea cada uno.</p>')}
@@ -2307,7 +2788,10 @@ async function exportData() {
   for (const p of state.places.filter(x => x.photoIds?.length)) {
     (await loadPhotos(p)).forEach(ph => photos.push({ ...ph, placeId: p.id }));
   }
-  const data = { app: 'mis-sitios', version: 2, exportedAt: new Date().toISOString(), places: state.places, photos };
+  for (const pl of state.plans.filter(x => x.entries.some(e => e.photoIds?.length))) {
+    (await loadPlanPhotos(pl)).forEach(ph => photos.push({ ...ph, planId: pl.id }));
+  }
+  const data = { app: 'mis-sitios', version: 2, exportedAt: new Date().toISOString(), places: state.places, photos, plans: state.plans };
   const blob = new Blob([JSON.stringify(data)], { type: 'application/json' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
@@ -2320,9 +2804,14 @@ async function importData(file) {
   try {
     const data = JSON.parse(await file.text());
     if (data.app !== 'mis-sitios' || !Array.isArray(data.places)) throw new Error('El archivo no es una copia de Mis Sitios.');
-    if (!confirm(`¿Importar ${data.places.length} sitios a la lista compartida? Los que ya existan se sobrescribirán.`)) return;
+    const plans = Array.isArray(data.plans) ? data.plans : [];
+    if (!confirm(`¿Importar ${data.places.length} sitios${plans.length ? ` y ${plans.length} planes` : ''} a la lista compartida? Los que ya existan se sobrescribirán.`)) return;
+    plans.forEach(pl => cloud.savePlan(normalizePlan(pl)).catch(onWriteError));
     if (data.version === 2) {
-      (data.photos || []).forEach(ph => { const { placeId, ...doc } = ph; cloud.savePhoto(placeId, doc).catch(onWriteError); });
+      (data.photos || []).forEach(ph => {
+        const { placeId, planId, ...doc } = ph;
+        (planId ? cloud.savePhoto(planId, doc, 'plans') : cloud.savePhoto(placeId, doc)).catch(onWriteError);
+      });
       data.places.forEach(upsertLocal); // normaliza las copias antiguas («review» → «reviews») antes de guardarlas
       await cloud.savePlaces(data.places);
     } else {
@@ -2332,7 +2821,7 @@ async function importData(file) {
       })));
       await importLegacy(data.places, photos);
     }
-    toast(`Importados ${data.places.length} sitios`);
+    toast(`Importados ${data.places.length} sitios` + (plans.length ? ` y ${plans.length} planes` : ''));
     refreshView();
   } catch (e) {
     toast('No se pudo importar: ' + e.message, 4000);
@@ -2408,6 +2897,12 @@ function bind() {
   });
   $('#wheel-spin').addEventListener('click', spinRoulette);
 
+  $('#plan-search').addEventListener('input', e => { state.planSearch = e.target.value; renderPlans(); });
+  $('#view-plans').addEventListener('keydown', e => {
+    const card = e.target.closest('.plan-card');
+    if (card && e.key === 'Enter') showPlan(card.dataset.id);
+  });
+
   $('#filters').addEventListener('click', e => {
     const chip = e.target.closest('.chip');
     if (!chip) return;
@@ -2463,6 +2958,15 @@ function bind() {
         case 'reserve': showReserve(id); break;
         case 'unreserve': cancelReserve(id); break;
         case 'ics': downloadIcs(id); break;
+        case 'plan': showPlan(id); break;
+        case 'plan-new': showPlanForm(); break;
+        case 'plan-new-with': showPlanForm(null, id); break;
+        case 'plan-edit': showPlanForm(state.plans.find(x => x.id === id)); break;
+        case 'plan-delete': deletePlan(id); break;
+        case 'plan-entry-new': showEntryForm(id, '', a.dataset.place || ''); break;
+        case 'plan-entry-edit': showEntryForm(id, a.dataset.entry); break;
+        case 'plan-entry-delete': deleteEntry(id, a.dataset.entry); break;
+        case 'plan-add': showAddToPlan(id); break;
         case 'to-pending': {
           const p = { ...state.places.find(x => x.id === id), status: 'pendientes' };
           p.order = nextOrder('pendientes');
@@ -2542,6 +3046,8 @@ function bind() {
     if (f.id === 'place-form') submitPlace(f);
     if (f.id === 'review-form') submitReview(f);
     if (f.id === 'resv-form') submitReserve(f);
+    if (f.id === 'plan-form') submitPlan(f);
+    if (f.id === 'entry-form') submitEntry(f);
     if (f.id === 'setup-form') submitSetup(f);
     if (f.id === 'member-form') {
       const em = f.email.value.trim().toLowerCase();
@@ -2560,6 +3066,8 @@ function bind() {
     }
     if (e.target.dataset.gm !== undefined && gImport) { gImport.items[Number(e.target.dataset.gm)].checked = e.target.checked; paintGmapsFoot(); }
   });
+
+  document.addEventListener('input', e => { if (e.target.id === 'plan-place-q') filterPlanPicker(e.target.value); });
 
   [$('#sheet'), $('#lightbox')].forEach(d => d.addEventListener('click', e => { if (e.target === d) d.close(); }));
   $('#sheet').addEventListener('close', () => { gImport = null; sheet()._activity = false; }); // cerrar la hoja detiene la búsqueda en OpenStreetMap
@@ -2662,6 +3170,7 @@ async function init() {
       if (unwatch) { unwatch(); unwatch = null; }
       if (unwatchActivity) { unwatchActivity(); unwatchActivity = null; }
       stopQueue();
+      stopPlans();
       state.activity = [];
       state.user = null;
       state.places = [];
