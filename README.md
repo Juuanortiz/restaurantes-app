@@ -8,9 +8,10 @@ App web para llevar **entre varias personas una lista compartida** de restaurant
 - **Pendientes / Probados**: son dos apartados separados. Al escribir la reseña, el sitio pasa a *Probados*.
 - **📅 Reservado**: cuando ya habéis reservado un sitio, pulsad *📅 Reservado* en su ficha (o *Hemos reservado* en la ruleta) y poned el día (por defecto, hoy), la hora, las personas y una nota. El sitio sube a *Reservados*, arriba de Pendientes, hasta que escribáis la reseña. Al escribirla, la fecha de la visita y la categoría probable (comida, cena…) ya vienen puestas, y la reserva se da por hecha. Desde la ficha se puede añadir a Google Calendar o descargar como `.ics`, con un aviso 1 hora antes.
 - **🔔 Actividad y notificaciones**: la campana muestra las próximas reservas y lo último que ha hecho cada uno (sitios añadidos, reseñas, reservas, ruleta). En *Ajustes → Notificaciones*, cada móvil elige de qué quiere avisos y activa los recordatorios de reservas: ese día, un rato antes y después, para escribir la reseña.
+- **📋 Planes**: cread un plan por cada cosa que os guste hacer (🥾 Senderismo, 🎬 Cine, 🍻 Ruta de tapas…) y apuntad en él cada día que lo hagáis, con el lugar, una valoración, notas, fotos y, si queréis, sitios de la lista. Las fotos funcionan igual que las de las reseñas: una miniatura en la lista compartida y el original en el álbum de Google Fotos; la última sale como portada del plan. Cada plan muestra cuántas veces lo habéis hecho, cuántas este año y los días desde la última, con los días agrupados por año. Si apuntáis una fecha futura, queda como *Próximo* y se puede añadir a Google Calendar. Desde la ficha de un sitio, *📋 A un plan* apunta un día con ese sitio.
 - **Ordenar por preferencia**: arrastráis los sitios (⠿) para hacer vuestro ranking. También se puede ordenar por precio, valoración, fecha o nombre.
 - **Reseñas conjuntas**: cada sitio puede tener varias, cada una con su categoría (desayuno, brunch, aperitivo, comida, cena, cóctel, copas, postre, café u otro). Todos podéis editarlas. Cada reseña lleva estrellas, fecha, gasto, «¿volveríais?», lo mejor, texto y fotos, y guarda quién la editó por última vez. La tarjeta muestra la media de estrellas, y en *Probados* se puede filtrar por categoría.
-- **✨ Wrapped**: vuestro resumen del año, al estilo Spotify, en diapositivas a pantalla completa. Cuenta las visitas (cada sitio y día con reseña), los sitios nuevos y los repetidos, el mes y el día favoritos, las rachas, los kilómetros recorridos de sitio en sitio por Madrid (con el recorrido dibujado), los barrios, las cocinas, las notas y el gasto. Con esos datos os asigna una personalidad gastronómica (Trotamundos, Fieles al barrio, Noctámbulos, Exploradores…) y se puede compartir como texto.
+- **✨ Wrapped**: vuestro resumen del año, al estilo Spotify, en diapositivas a pantalla completa. Cuenta las visitas (cada sitio y día con reseña, o apuntado en un plan), los sitios nuevos y los repetidos, el mes y el día favoritos, las rachas, los kilómetros recorridos de sitio en sitio por Madrid (con el recorrido dibujado), los barrios, las cocinas, las notas, el gasto, las reservas y los planes. Con esos datos os asigna una personalidad (Trotamundos, Fieles al barrio, Noctámbulos, Previsores, Exploradores…) y se puede compartir como texto.
 - **Filtros** por tipo de comida, tipo de sitio, precio, ciudad y valoración, además de la búsqueda libre.
 - **Tiempo real y sin conexión**: lo que añade una persona le aparece al momento a la otra, y la app funciona aunque no haya red.
 - **Instalable** en el móvil. En Android aparece en el menú *Compartir* de Instagram y TikTok.
@@ -43,7 +44,7 @@ En GitHub, ve a **Settings → Pages → Source: Deploy from a branch → `main`
    - Edición *Standard*, ubicación en Europa (por ejemplo, `europe-southwest1`, Madrid) y **modo de producción**.
    - En la pestaña **Reglas**, pega el contenido de [`firestore.rules`](firestore.rules) y **cambia `TU_CORREO@gmail.com` por tu correo**. Pulsa **Publicar**.
    - Esas reglas hacen que **solo tú y las cuentas que autorices** podáis leer o escribir. Tu correo queda solo en la consola de Firebase, no en este repositorio.
-   - **Si ya teníais la app configurada**, vuelve a pegar las reglas cuando se actualicen (por ejemplo, la sección `activity` del historial de notificaciones) y pulsa **Publicar**. Mientras no lo hagas, la app funciona, pero sin historial ni avisos de actividad.
+   - **Si ya teníais la app configurada**, vuelve a pegar las reglas cuando se actualicen (por ejemplo, la sección `activity` del historial de notificaciones o la sección `plans` de los planes y sus fotos) y pulsa **Publicar**. Mientras no lo hagas, la app funciona, pero sin historial ni avisos de actividad, y sin planes.
 5. Abre la web, pega la configuración del paso 2 y entra con Google.
 
 ### 3. Invitar a la otra persona
@@ -64,11 +65,12 @@ Sin Google Fotos, la lista guarda una versión reducida de cada foto (800 px), q
 5. En la app, ve a **Ajustes → Fotos en Google Fotos**, pega el ID y pulsa **Conectar**. Google avisará de que «la app no está verificada». Es normal, porque es vuestra propia app: pulsa *Continuar* y marca **todos** los permisos. El ID se incluye en los enlaces de invitación que copies después.
 
 **Cómo quedan las fotos:**
-- Cada persona sube sus originales a **su propio** álbum «Mis Sitios». Google no deja que una app suba fotos al álbum de otra cuenta.
-- Para tener un álbum común, el propietario lo comparte desde Google Fotos (*Compartir*, con colaboración activada) y pega el enlace en **Ajustes → Lista compartida → Enlace del álbum compartido**. Ese enlace aparece en todas las reseñas con fotos.
-- Las fotos que cada persona sube se ven en grande en su propio móvil. Las de la otra persona se ven en tamaño reducido; los originales están en el álbum.
+- Todas las fotos originales acaban en el álbum «Mis Sitios» **del propietario** de la lista. Solo el propietario necesita conectar Google Fotos.
+- Google no deja que una app suba fotos al álbum de otra cuenta. Por eso, las fotos de las demás personas esperan en una cola de Firestore (`uploadQueue`) y el móvil del propietario las sube a su álbum cuando abre la app con Google Fotos conectado. Si no hay sesión de Google, la app lo avisa y se suben con *Ajustes → Subir fotos pendientes*. Al subirse, salen de la cola.
+- Para que el álbum sea común, el propietario pulsa **Ajustes → Abrir mi álbum**, lo comparte desde Google Fotos (*Compartir*, con colaboración activada) y pega el enlace en **Ajustes → Lista compartida → Enlace del álbum compartido**. Ese enlace aparece en todas las reseñas con fotos. Compartid ese álbum y no otro creado a mano: la app no puede subir a álbumes que no ha creado ella.
+- El propietario ve todas las fotos en grande. Las demás personas las ven en tamaño reducido; los originales están en el álbum.
 - La app **solo ve las fotos que ella misma ha subido**. Las que añadáis a mano en Google Fotos no aparecen en la app.
-- Si quitas una foto o borras un sitio, la foto sale del álbum, pero **sigue en tu biblioteca** de Google Fotos (la API no permite borrarla).
+- Si el propietario quita una foto o borra un sitio, la foto sale del álbum, pero **sigue en tu biblioteca** de Google Fotos (la API no permite borrarla).
 - Sin conexión, las fotos quedan **pendientes** en el móvil y se suben con *Ajustes → Subir fotos pendientes*.
 
 ## Notificaciones: qué llega y cuándo

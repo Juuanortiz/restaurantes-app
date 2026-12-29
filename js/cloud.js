@@ -3,6 +3,9 @@
 //   places/{placeId}                 un sitio (datos, orden, reseñas por categoría, miniatura de portada)
 //   places/{placeId}/photos/{id}     una foto: miniatura (dataURL) + id en Google Fotos de quien la subió
 //   config/members                   { owner, emails: [...], albumUrl }  (solo el propietario puede cambiarlo)
+//   uploadQueue/{photoId}(/parts/n)  originales que otra persona deja para que el propietario los suba a su álbum
+//   plans/{planId}                   un plan (p. ej. «Senderismo») con los días que se ha hecho
+//   plans/{planId}/photos/{id}       una foto de un día del plan (igual que las de los sitios)
 //   activity/{id}                    historial: quién añadió, reseñó, reservó o giró la ruleta (para las notificaciones)
 // Quién puede leer/escribir lo deciden las reglas de seguridad de Firestore (ver README).
 // Las escrituras no se esperan en la interfaz: Firestore las aplica al momento en local y las envía
@@ -49,6 +52,7 @@ export function parseConfig(text) {
   };
 }
 
+const QUEUE_PART = 900_000; // bytes por trozo en la cola de fotos (límite de Firestore: 1 MiB por documento)
 const clean = (o) => JSON.parse(JSON.stringify(o)); // Firestore no admite "undefined"
 // `review` es un resumen que la app calcula a partir de `reviews`: no se guarda
 const placeDoc = ({ review, ...rest }) => clean(rest);
@@ -108,14 +112,32 @@ export const cloud = {
     return snap.docs.map(d => d.data());
   },
 
-  async photos(placeId) {
-    const snap = await F.getDocs(F.collection(fs, 'places', placeId, 'photos'));
+  // Fotos de un sitio (col = 'places') o de un plan (col = 'plans')
+  async photos(ownerId, col = 'places') {
+    const snap = await F.getDocs(F.collection(fs, col, ownerId, 'photos'));
     return snap.docs.map(d => ({ ...d.data(), id: d.id }));
   },
 
-  savePhoto(placeId, photo) { return F.setDoc(F.doc(fs, 'places', placeId, 'photos', photo.id), clean(photo)); },
-  updatePhoto(placeId, id, data) { return F.setDoc(F.doc(fs, 'places', placeId, 'photos', id), clean(data), { merge: true }); },
-  deletePhoto(placeId, id) { return F.deleteDoc(F.doc(fs, 'places', placeId, 'photos', id)); },
+  savePhoto(ownerId, photo, col = 'places') { return F.setDoc(F.doc(fs, col, ownerId, 'photos', photo.id), clean(photo)); },
+  updatePhoto(ownerId, id, data, col = 'places') { return F.setDoc(F.doc(fs, col, ownerId, 'photos', id), clean(data), { merge: true }); },
+  deletePhoto(ownerId, id, col = 'places') { return F.deleteDoc(F.doc(fs, col, ownerId, 'photos', id)); },
+
+  /** Escucha los planes en tiempo real. */
+  watchPlans(onData, onError) {
+    return F.onSnapshot(F.collection(fs, 'plans'),
+      snap => onData(snap.docs.map(d => ({ ...d.data(), id: d.id }))),
+      onError);
+  },
+  savePlan(plan) { return F.setDoc(F.doc(fs, 'plans', plan.id), clean(plan)); },
+  /** Borra el plan y sus fotos. Devuelve los datos de las fotos borradas. */
+  async deletePlan(id) {
+    const snap = await F.getDocs(F.collection(fs, 'plans', id, 'photos'));
+    const b = F.writeBatch(fs);
+    snap.docs.forEach(d => b.delete(d.ref));
+    b.delete(F.doc(fs, 'plans', id));
+    await b.commit();
+    return snap.docs.map(d => d.data());
+  },
 
   /** Últimas entradas del historial de actividad, en tiempo real. */
   watchActivity(onData, onError, max = 40) {
@@ -124,6 +146,46 @@ export const cloud = {
   },
 
   logActivity(a) { return F.setDoc(F.doc(fs, 'activity', a.id), clean(a)); },
+
+  // ---- Cola de originales para el álbum del propietario ----
+  // Google Fotos solo deja subir al álbum de la propia cuenta. Por eso los demás dejan aquí el original
+  // (troceado: un documento de Firestore no puede pasar de 1 MiB) y el móvil del propietario lo sube a su álbum.
+
+  /** Deja una foto en la cola. item: { id, placeId | planId, by, createdAt } */
+  async enqueueUpload(item, blob) {
+    const buf = new Uint8Array(await blob.arrayBuffer());
+    const n = Math.max(1, Math.ceil(buf.length / QUEUE_PART));
+    const b = F.writeBatch(fs);
+    for (let i = 0; i < n; i++) {
+      b.set(F.doc(fs, 'uploadQueue', item.id, 'parts', String(i)),
+        { data: F.Bytes.fromUint8Array(buf.slice(i * QUEUE_PART, (i + 1) * QUEUE_PART)) });
+    }
+    // En el mismo lote: el propietario nunca ve la entrada sin sus trozos
+    b.set(F.doc(fs, 'uploadQueue', item.id), clean({ ...item, parts: n, type: blob.type || 'image/jpeg' }));
+    return b.commit();
+  },
+
+  /** Escucha la cola (solo los datos de cada entrada, sin la foto). */
+  watchQueue(onData, onError) {
+    return F.onSnapshot(F.collection(fs, 'uploadQueue'),
+      snap => onData(snap.docs.map(d => ({ ...d.data(), id: d.id }))), onError);
+  },
+
+  /** Reconstruye la foto de una entrada de la cola. */
+  async queuedBlob(entry) {
+    const snap = await F.getDocs(F.collection(fs, 'uploadQueue', entry.id, 'parts'));
+    const parts = snap.docs.sort((a, b) => Number(a.id) - Number(b.id)).map(d => d.data().data.toUint8Array());
+    if (parts.length !== entry.parts) throw new Error('Foto incompleta en la cola');
+    return new Blob(parts, { type: entry.type || 'image/jpeg' });
+  },
+
+  async dequeue(id) {
+    const snap = await F.getDocs(F.collection(fs, 'uploadQueue', id, 'parts'));
+    const b = F.writeBatch(fs);
+    snap.docs.forEach(d => b.delete(d.ref));
+    b.delete(F.doc(fs, 'uploadQueue', id));
+    await b.commit();
+  },
 
   async getMembers() {
     const s = await F.getDoc(F.doc(fs, 'config', 'members'));
