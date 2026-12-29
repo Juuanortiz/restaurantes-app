@@ -7,6 +7,7 @@ import { gp } from './gphotos.js';
 import { cloud, getConfig, setConfig, parseConfig } from './cloud.js';
 import { searchPlaces, findPlace, matchPlace, sameName, distanceM, ATTRIBUTION_HTML } from './osm.js';
 import { parseGoogleList } from './gmaps.js';
+import { wrappedYears, computeWrapped, buildSlides, previewHtml, openStory, shareText } from './wrapped.js';
 import './remind-core.js'; // self.MSRemind: recordatorios de reservas (compartido con el service worker)
 
 // ---------- Utilidades ----------
@@ -153,6 +154,7 @@ const state = {
   pendingOpen: null,  // id de sitio que abrir al arrancar (al tocar una notificación)
   queue: [],          // fotos de otras personas esperando a que el propietario las suba a su álbum
   plans: [],          // planes compartidos (colección «plans»)
+  wrapped: { period: '', stats: null },
   plansError: '',     // p. ej. permission-denied si las reglas de Firestore no incluyen «plans»
   plansLoaded: false, // hasta que llegan, no se sabe si una foto pendiente de un plan sigue existiendo
   planSearch: '',
@@ -207,6 +209,7 @@ function setPhase(phase, info = '') {
     $('#view-map').hidden = true;
     $('#view-roulette').hidden = true;
     $('#view-plans').hidden = true;
+    $('#view-wrapped').hidden = true;
     renderGate(info);
   } else {
     route();
@@ -302,6 +305,7 @@ function refreshView() {
   else if (state.tab === 'mapa') renderMap();
   else if (state.tab === 'ruleta') renderRoulette();
   else if (state.tab === 'planes') renderPlans();
+  else if (state.tab === 'wrapped') renderWrapped();
   else renderList();
 }
 
@@ -315,18 +319,20 @@ async function loadMembers() {
 function route() {
   if (state.phase !== 'app') return;
   const h = (location.hash || '#pendientes').slice(1);
-  state.tab = ['pendientes', 'probados', 'mapa', 'ruleta', 'planes', 'ajustes'].includes(h) ? h : 'pendientes';
+  state.tab = ['pendientes', 'probados', 'mapa', 'ruleta', 'planes', 'wrapped', 'ajustes'].includes(h) ? h : 'pendientes';
   $$('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === state.tab));
   $('#view-list').hidden = !['pendientes', 'probados'].includes(state.tab);
   $('#view-settings').hidden = state.tab !== 'ajustes';
   $('#view-map').hidden = state.tab !== 'mapa';
   $('#view-roulette').hidden = state.tab !== 'ruleta';
   $('#view-plans').hidden = state.tab !== 'planes';
+  $('#view-wrapped').hidden = state.tab !== 'wrapped';
   if (state.tab !== 'mapa') stopGeo();
   if (state.tab === 'ajustes') renderSettings();
   else if (state.tab === 'mapa') renderMap();
   else if (state.tab === 'ruleta') renderRoulette();
   else if (state.tab === 'planes') renderPlans();
+  else if (state.tab === 'wrapped') renderWrapped();
   else renderList();
 }
 
@@ -911,6 +917,40 @@ function spinRoulette() {
   }, ms + 50);
 }
 
+// ---------- Wrapped ----------
+function renderWrapped() {
+  renderCounts();
+  const w = state.wrapped;
+  const years = wrappedYears(state.places, state.plans);
+  const thisYear = String(new Date().getFullYear());
+  if (w.period !== 'todo' && !years.includes(w.period)) w.period = years.includes(thisYear) ? thisYear : (years[0] || '');
+  const opts = years.length > 1 ? [...years, 'todo'] : years;
+  $('#wrapped-years').innerHTML = opts.length > 1
+    ? opts.map(y => `<button type="button" class="chip ${w.period === y ? 'on' : ''}" data-wyear="${esc(y)}">${y === 'todo' ? 'Desde siempre' : esc(y)}</button>`).join('')
+    : '';
+  w.stats = w.period ? computeWrapped(state.places, w.period, { plans: state.plans }) : null;
+  $('#wrapped-body').innerHTML = w.stats
+    ? previewHtml(w.stats) + '<p class="hint">Cuenta como visita cada sitio con reseña en su «Fecha de la visita» y cada sitio enlazado en un día de un plan (el mismo sitio el mismo día es una sola visita). La distancia es la suma en línea recta entre sitios visitados uno detrás de otro.</p>'
+    : `<div class="empty"><div class="big">✨</div><p>Aún no hay visitas para hacer vuestro Wrapped.</p><p class="small">Cuando escribáis reseñas o apuntéis días en vuestros planes, aquí aparecerá vuestro resumen del año: kilómetros recorridos, sitio de confianza, planes, personalidad…</p></div>`;
+}
+
+function openWrapped() {
+  const s = state.wrapped.stats;
+  if (s) openStory(buildSlides(s, { categories: CATEGORIES, kindEmoji: KIND_EMOJI }));
+}
+
+async function shareWrapped() {
+  const s = state.wrapped.stats;
+  if (!s) return;
+  const text = shareText(s);
+  try {
+    if (navigator.share) { await navigator.share({ text }); return; }
+  } catch (e) {
+    if (e?.name === 'AbortError') return;
+  }
+  try { await navigator.clipboard.writeText(text); toast('Resumen copiado. Pégalo donde quieras.'); } catch { prompt('Copia el resumen:', text); }
+}
+
 // ---------- Planes ----------
 // Un plan es una lista de actividades del mismo tipo («Senderismo», «Ruta de tapas», «Cine»…) y guarda
 // cada día que se ha hecho (o que se va a hacer). Colección «plans»:
@@ -957,6 +997,7 @@ function startPlans() {
     }
     renderCounts();
     if (state.tab === 'planes') renderPlans();
+    else if (state.tab === 'wrapped') renderWrapped();
   }, err => {
     console.warn(err);
     state.plansError = err.code || err.message || 'error';
@@ -2226,6 +2267,7 @@ async function submitReview(form) {
     highlights: fd.get('highlights').trim(),
     text: fd.get('text').trim(),
     photoIds: draft.photos.map(x => x.id),
+    ...(prev?.reserved ? { reserved: prev.reserved } : {}),
     createdBy: prev?.createdBy || me(),
     createdAt: prev?.createdAt || Date.now(),
     updatedBy: me(),
@@ -2233,7 +2275,12 @@ async function submitReview(form) {
   };
   p.reviews = prev ? base.reviews.map(x => (x.id === prev.id ? review : x)) : [...base.reviews, review];
   // La reseña de la visita reservada cierra la reserva (una reseña de una visita anterior no)
-  if (!prev && hasResv(p) && review.visitDate >= p.reservation.date) delete p.reservation;
+  if (!prev && hasResv(p) && review.visitDate >= p.reservation.date) {
+    // Se guarda en la reseña que la visita fue con reserva (lo usa el Wrapped)
+    const rv = p.reservation;
+    review.reserved = { date: rv.date, time: rv.time || '', people: rv.people || null, at: rv.at || null };
+    delete p.reservation;
+  }
   await setPhotosAndCover(p, base, draft.photos);
   const wasPending = p.status !== 'probados';
   if (wasPending) { p.status = 'probados'; p.order = nextOrder('probados'); }
@@ -2896,6 +2943,12 @@ function bind() {
     renderRoulette();
   });
   $('#wheel-spin').addEventListener('click', spinRoulette);
+  $('#wrapped-years').addEventListener('click', e => {
+    const chip = e.target.closest('[data-wyear]');
+    if (!chip) return;
+    state.wrapped.period = chip.dataset.wyear;
+    renderWrapped();
+  });
 
   $('#plan-search').addEventListener('input', e => { state.planSearch = e.target.value; renderPlans(); });
   $('#view-plans').addEventListener('keydown', e => {
@@ -2949,6 +3002,8 @@ function bind() {
         case 'gmaps-import': importGmaps(); break;
         case 'gmaps-again': showAdd('gmaps'); break;
         case 'roulette-spin': spinRoulette(); break;
+        case 'wrapped-open': openWrapped(); break;
+        case 'wrapped-share': shareWrapped(); break;
         case 'roulette-clear': if (!state.roulette.spinning) { state.roulette.filters = emptyFilters(); renderRoulette(); } break;
         case 'clear-filters': state.filters[state.tab] = emptyFilters(); state.search[state.tab] = ''; renderList(); break;
         case 'edit': showForm(state.places.find(p => p.id === id)); break;
